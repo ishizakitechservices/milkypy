@@ -25,9 +25,11 @@ import {
   Search,
   X,
   Check,
+  SlidersHorizontal,
 } from "lucide-react";
 import { UserProgress } from "../types";
 import { getCurriculumModules, getAllLessons } from "../data/curriculum";
+import { getQuestionSignature } from "../lib/quizBank";
 import {
   DynamicQuizQuestion,
   buildAdaptiveQuizDeck,
@@ -45,11 +47,14 @@ import {
   saveQuizSession,
   clearAllQuizTracking,
   computeOverallQuizStats,
+  loadRecentQuizQuestions,
+  appendRecentQuizQuestions,
 } from "../lib/quizStorage";
 import { CopyCodeButton } from "./CopyCodeButton";
 import { QuizFeedbackActionsBar } from "./QuizFeedbackActionsBar";
 
 const QUIZ_SESSION_STORAGE_KEY = "milkypy_active_quiz_session_v1";
+const CUSTOM_QUIZ_TOPICS_KEY = "milkypy_custom_quiz_topics_v1";
 
 interface QuizViewProps {
   progress: UserProgress;
@@ -122,11 +127,44 @@ export const QuizView: React.FC<QuizViewProps> = ({
   const [difficultyPref, setDifficultyPref] = useState<
     "adaptive" | "beginner" | "intermediate" | "mixed"
   >("adaptive");
+  const [customLessonIds, setCustomLessonIds] = useState<string[]>(() => {
+    const validIds = new Set(allLessons.map((l) => l.lesson.id));
+    if (Array.isArray(savedSession?.customLessonIds)) {
+      const fromSession = savedSession.customLessonIds.filter(
+        (id: unknown): id is string => typeof id === "string" && validIds.has(id)
+      );
+      if (fromSession.length > 0) return fromSession;
+    }
+    try {
+      const raw = localStorage.getItem(CUSTOM_QUIZ_TOPICS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const valid = parsed.filter(
+            (id: unknown): id is string => typeof id === "string" && validIds.has(id)
+          );
+          if (valid.length > 0) return valid;
+        }
+      }
+    } catch {
+      // ignore invalid saved custom topics
+    }
+    const fallback = progress.lastActiveLessonId || allLessons[0]?.lesson.id;
+    return fallback ? [fallback] : [];
+  });
+  const [customTopicSearch, setCustomTopicSearch] = useState<string>("");
 
-  // Persistent Mastery & History
+  // Persistent Mastery, History & Recent Question Tracking Array
   const [masteryMap, setMasteryMap] = useState<Record<string, LessonMasteryRecord>>(
     () => loadLessonMastery()
   );
+  const [recentQuestionIds, setRecentQuestionIds] = useState<string[]>(() => {
+    const persisted = loadRecentQuizQuestions();
+    if (Array.isArray(savedSession?.recentQuestionIds) && savedSession.recentQuestionIds.length > 0) {
+      return appendRecentQuizQuestions(persisted, savedSession.recentQuestionIds);
+    }
+    return persisted;
+  });
   const [history, setHistory] = useState<QuizSessionRecord[]>(() =>
     loadQuizHistorySync()
   );
@@ -189,6 +227,15 @@ export const QuizView: React.FC<QuizViewProps> = ({
   progressRef.current = progress;
   const stepperBtnRefs = useRef<Record<number, HTMLButtonElement | null>>({});
 
+  // Persist custom topic selections
+  useEffect(() => {
+    try {
+      localStorage.setItem(CUSTOM_QUIZ_TOPICS_KEY, JSON.stringify(customLessonIds));
+    } catch {
+      // ignore storage errors
+    }
+  }, [customLessonIds]);
+
   // Persist active or summary quiz state so jumping to Lesson / Playground never loses quiz progress
   useEffect(() => {
     try {
@@ -200,6 +247,8 @@ export const QuizView: React.FC<QuizViewProps> = ({
             scope,
             scopeLabel,
             selectionReason,
+            customLessonIds,
+            recentQuestionIds,
             deck,
             currentIdx,
             selectedOption,
@@ -223,6 +272,8 @@ export const QuizView: React.FC<QuizViewProps> = ({
     scope,
     scopeLabel,
     selectionReason,
+    customLessonIds,
+    recentQuestionIds,
     deck,
     currentIdx,
     selectedOption,
@@ -308,8 +359,11 @@ export const QuizView: React.FC<QuizViewProps> = ({
       scope,
       selectedModuleId,
       selectedLessonId,
+      customLessonIds,
+      recentQuestionSignatures: recentQuestionIds,
       count: scope === "timed-blitz" ? 12 : questionCount,
       difficulty: difficultyPref,
+      markAsSeen: false,
     });
   }, [
     progress,
@@ -318,6 +372,8 @@ export const QuizView: React.FC<QuizViewProps> = ({
     scope,
     selectedModuleId,
     selectedLessonId,
+    customLessonIds,
+    recentQuestionIds,
     questionCount,
     difficultyPref,
   ]);
@@ -379,23 +435,34 @@ export const QuizView: React.FC<QuizViewProps> = ({
     [onUpdateProgress]
   );
 
-  // Start a quiz session with optional override scope/lesson/module
+  // Start a quiz session with optional override scope/lesson/module/customLessonIds
   const startQuiz = useCallback(
     (overrides?: {
       scope?: QuizScope;
       lessonId?: string;
       moduleId?: string;
+      customLessonIds?: string[];
       count?: number;
     }) => {
       const targetScope = overrides?.scope ?? scope;
       const targetLesson = overrides?.lessonId ?? selectedLessonId;
       const targetModule = overrides?.moduleId ?? selectedModuleId;
+      const targetCustomLessons = overrides?.customLessonIds ?? customLessonIds;
       const targetCount =
         overrides?.count ?? (targetScope === "timed-blitz" ? 12 : questionCount);
 
       if (overrides?.scope) setScope(overrides.scope);
       if (overrides?.lessonId) setSelectedLessonId(overrides.lessonId);
       if (overrides?.moduleId) setSelectedModuleId(overrides.moduleId);
+      if (overrides?.customLessonIds) setCustomLessonIds(overrides.customLessonIds);
+
+      if (targetScope === "custom-topics" && targetCustomLessons.length === 0) {
+        setScope("custom-topics");
+        setActiveTab("quiz");
+        setWizardStep(2);
+        setStage("setup");
+        return;
+      }
 
       const plan = buildAdaptiveQuizDeck({
         progress,
@@ -404,9 +471,25 @@ export const QuizView: React.FC<QuizViewProps> = ({
         scope: targetScope,
         selectedModuleId: targetModule,
         selectedLessonId: targetLesson,
+        customLessonIds: targetCustomLessons,
+        recentQuestionSignatures: recentQuestionIds,
         count: targetCount,
         difficulty: difficultyPref,
+        markAsSeen: true,
       });
+
+      if (plan.questions.length === 0) {
+        setActiveTab("quiz");
+        setWizardStep(2);
+        setStage("setup");
+        return;
+      }
+
+      if (plan.selectedSignatures.length > 0) {
+        setRecentQuestionIds((prev) =>
+          appendRecentQuizQuestions(prev, plan.selectedSignatures)
+        );
+      }
 
       setDeck(plan.questions);
       setScopeLabel(plan.scopeLabel);
@@ -429,6 +512,8 @@ export const QuizView: React.FC<QuizViewProps> = ({
       scope,
       selectedLessonId,
       selectedModuleId,
+      customLessonIds,
+      recentQuestionIds,
       questionCount,
       progress,
       modules,
@@ -535,6 +620,9 @@ export const QuizView: React.FC<QuizViewProps> = ({
         isCorrect,
       });
       setMasteryMap(updatedMastery);
+
+      const qSig = getQuestionSignature(currentQuestion);
+      setRecentQuestionIds((prev) => appendRecentQuizQuestions(prev, [qSig]));
 
       const attempt: QuizQuestionAttempt = {
         questionId: currentQuestion.id,
@@ -666,7 +754,14 @@ export const QuizView: React.FC<QuizViewProps> = ({
     setAiStatusNote(null);
 
     try {
+      const customTargetId =
+        scope === "custom-topics" && customLessonIds.length > 0
+          ? customLessonIds[Math.floor(Math.random() * customLessonIds.length)]
+          : null;
       const targetLessonItem =
+        (customTargetId
+          ? allLessons.find((l) => l.lesson.id === customTargetId)
+          : undefined) ||
         allLessons.find((l) => l.lesson.id === selectedLessonId) ||
         allLessons.find((l) => l.lesson.id === progress.lastActiveLessonId) ||
         allLessons[0];
@@ -684,7 +779,11 @@ export const QuizView: React.FC<QuizViewProps> = ({
         difficultyPref === "beginner" ? "beginner" : "intermediate",
         targetLessonItem
           ? { id: targetLessonItem.module.id, title: targetLessonItem.module.title }
-          : undefined
+          : undefined,
+        recentQuestionIds
+      );
+      setRecentQuestionIds((prev) =>
+        appendRecentQuizQuestions(prev, [getQuestionSignature(localQ)])
       );
 
       if (stage === "active") {
@@ -752,7 +851,11 @@ export const QuizView: React.FC<QuizViewProps> = ({
       new Set(attempts.filter((a) => !a.isCorrect).map((a) => a.lessonId))
     );
     if (missedIds.length > 0) {
-      startQuiz({ scope: "weak-spots", count: Math.max(5, missedIds.length * 2) });
+      startQuiz({
+        scope: "custom-topics",
+        customLessonIds: missedIds,
+        count: Math.max(5, Math.min(20, missedIds.length * 2)),
+      });
     } else {
       startQuiz({ scope: "adaptive" });
     }
@@ -766,6 +869,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
     await clearAllQuizTracking();
     setMasteryMap({});
     setHistory([]);
+    setRecentQuestionIds([]);
     setConfirmResetStats(false);
   };
 
@@ -848,6 +952,12 @@ export const QuizView: React.FC<QuizViewProps> = ({
           icon: Target,
         },
         {
+          id: "custom-topics" as QuizScope,
+          title: "Custom Topics",
+          desc: "Pick any mix of lessons across all modules",
+          icon: SlidersHorizontal,
+        },
+        {
           id: "current-lesson" as QuizScope,
           title: "One Lesson",
           desc: "Focus on questions from a single lesson",
@@ -876,6 +986,69 @@ export const QuizView: React.FC<QuizViewProps> = ({
         },
       ] as const,
     [overallStats.weakLessonIds.length]
+  );
+
+  const filteredCustomModules = useMemo(() => {
+    const q = customTopicSearch.trim().toLowerCase();
+    if (!q) return modules;
+    return modules
+      .map((mod) => {
+        const modMatches = mod.title.toLowerCase().includes(q);
+        const lessons = modMatches
+          ? mod.lessons
+          : mod.lessons.filter((l) => l.title.toLowerCase().includes(q));
+        return { ...mod, lessons };
+      })
+      .filter((mod) => mod.lessons.length > 0);
+  }, [modules, customTopicSearch]);
+
+  const toggleCustomLessonId = useCallback((lessonId: string) => {
+    setCustomLessonIds((prev) =>
+      prev.includes(lessonId)
+        ? prev.filter((id) => id !== lessonId)
+        : [...prev, lessonId]
+    );
+  }, []);
+
+  const toggleCustomModuleLessons = useCallback((lessonIds: string[]) => {
+    setCustomLessonIds((prev) => {
+      const prevSet = new Set(prev);
+      const allSelected = lessonIds.every((id) => prevSet.has(id));
+      if (allSelected) {
+        return prev.filter((id) => !lessonIds.includes(id));
+      }
+      const next = new Set(prev);
+      for (const id of lessonIds) next.add(id);
+      return Array.from(next);
+    });
+  }, []);
+
+  const applyCustomTopicPreset = useCallback(
+    (preset: "all" | "weak" | "completed" | "clear") => {
+      if (preset === "clear") {
+        setCustomLessonIds([]);
+        return;
+      }
+      if (preset === "all") {
+        setCustomLessonIds(allLessons.map((l) => l.lesson.id));
+        return;
+      }
+      if (preset === "completed") {
+        const done = progress.completedLessonIds || [];
+        setCustomLessonIds(
+          done.length > 0 ? done : allLessons.slice(0, 3).map((l) => l.lesson.id)
+        );
+        return;
+      }
+      const weak = allLessons
+        .filter((l) => {
+          const rec = masteryMap[l.lesson.id];
+          return rec && rec.attempts > 0 && rec.correct / rec.attempts < 0.75;
+        })
+        .map((l) => l.lesson.id);
+      setCustomLessonIds(weak);
+    },
+    [allLessons, masteryMap, progress.completedLessonIds]
   );
 
   const difficultyLabelMap: Record<typeof difficultyPref, string> = {
@@ -1271,6 +1444,163 @@ export const QuizView: React.FC<QuizViewProps> = ({
                         </div>
                       )}
 
+                      {scope === "custom-topics" && (
+                        <div className="space-y-3.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-white block">
+                                Pick Your Topics
+                              </span>
+                              <span className="text-xs text-slate-500 dark:text-[#BFC4CE] tabular-nums">
+                                {customLessonIds.length}/{allLessons.length} selected
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => applyCustomTopicPreset("all")}
+                                className="min-h-[44px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-[#252933] text-xs font-semibold text-slate-700 dark:text-[#BFC4CE] transition-colors cursor-pointer whitespace-nowrap"
+                              >
+                                Select All
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => applyCustomTopicPreset("weak")}
+                                className="min-h-[44px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-[#252933] text-xs font-semibold text-amber-700 dark:text-[#F2BC72] transition-colors cursor-pointer whitespace-nowrap"
+                              >
+                                Weak Spots
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => applyCustomTopicPreset("completed")}
+                                className="min-h-[44px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-[#252933] text-xs font-semibold text-emerald-700 dark:text-[#65D9D0] transition-colors cursor-pointer whitespace-nowrap"
+                              >
+                                Completed
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => applyCustomTopicPreset("clear")}
+                                className="min-h-[44px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-[#252933] text-xs font-semibold text-slate-500 dark:text-slate-400 transition-colors cursor-pointer whitespace-nowrap"
+                              >
+                                Clear
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="relative">
+                            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                            <input
+                              type="text"
+                              value={customTopicSearch}
+                              onChange={(e) => setCustomTopicSearch(e.target.value)}
+                              placeholder="Filter modules or lessons..."
+                              className="w-full min-h-[44px] pl-10 pr-11 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#08090D] text-xs sm:text-sm text-slate-900 dark:text-white focus:outline-hidden focus:border-blue-500"
+                            />
+                            {customTopicSearch && (
+                              <button
+                                type="button"
+                                onClick={() => setCustomTopicSearch("")}
+                                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white absolute right-0.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                                aria-label="Clear custom topic search"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            )}
+                          </div>
+
+                          {customLessonIds.length === 0 && (
+                            <div className="p-3.5 rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/20 text-xs font-medium text-amber-900 dark:text-[#F2BC72]">
+                              Select at least 1 topic below to build your custom quiz.
+                            </div>
+                          )}
+
+                          <div className="max-h-[380px] overflow-y-auto space-y-3 pr-1">
+                            {filteredCustomModules.length === 0 ? (
+                              <div className="p-6 text-center rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#08090D]/50 text-xs text-slate-500 dark:text-[#BFC4CE]">
+                                No lessons match "{customTopicSearch}".
+                              </div>
+                            ) : (
+                              filteredCustomModules.map((mod) => {
+                                const modLessonIds = mod.lessons.map((l) => l.id);
+                                const selectedInMod = modLessonIds.filter((id) =>
+                                  customLessonIds.includes(id)
+                                ).length;
+                                const allInModSelected =
+                                  modLessonIds.length > 0 &&
+                                  selectedInMod === modLessonIds.length;
+                                return (
+                                  <div
+                                    key={mod.id}
+                                    className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-[#08090D]/40 overflow-hidden"
+                                  >
+                                    <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-100/70 dark:bg-[#15171E]">
+                                      <div className="min-w-0">
+                                        <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
+                                          {mod.title}
+                                        </div>
+                                        <div className="text-[11px] text-slate-500 dark:text-[#BFC4CE] tabular-nums">
+                                          {selectedInMod}/{mod.lessons.length} selected
+                                        </div>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleCustomModuleLessons(modLessonIds)}
+                                        className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-white dark:hover:bg-[#252933] text-xs font-semibold text-blue-600 dark:text-[#8BBEFF] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                                      >
+                                        {allInModSelected ? "Deselect Module" : "Select Module"}
+                                      </button>
+                                    </div>
+
+                                    <div className="p-2.5 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                      {mod.lessons.map((l) => {
+                                        const isSelected = customLessonIds.includes(l.id);
+                                        const isDone = progress.completedLessonIds.includes(l.id);
+                                        const rec = masteryMap[l.id];
+                                        const accText =
+                                          rec && rec.attempts > 0
+                                            ? `${Math.round((rec.correct / rec.attempts) * 100)}% accuracy`
+                                            : "Not quizzed";
+                                        return (
+                                          <button
+                                            key={l.id}
+                                            type="button"
+                                            onClick={() => toggleCustomLessonId(l.id)}
+                                            aria-pressed={isSelected}
+                                            className={`min-h-[48px] p-3 rounded-xl border text-left transition-colors cursor-pointer flex items-center gap-3 ${
+                                              isSelected
+                                                ? "border-blue-500 bg-blue-50/80 dark:bg-[#8BBEFF]/12 dark:border-[#8BBEFF]"
+                                                : "border-slate-200 dark:border-slate-800 bg-white dark:bg-[#15171E] hover:border-slate-300 dark:hover:border-slate-700"
+                                            }`}
+                                          >
+                                            <span
+                                              className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                                                isSelected
+                                                  ? "border-blue-600 bg-blue-600 dark:border-[#8BBEFF] dark:bg-[#8BBEFF] text-white dark:text-[#08090D]"
+                                                  : "border-slate-300 dark:border-slate-600 bg-white dark:bg-[#08090D]"
+                                              }`}
+                                            >
+                                              {isSelected && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+                                            </span>
+                                            <div className="min-w-0 flex-1">
+                                              <div className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white truncate">
+                                                {l.title}
+                                              </div>
+                                              <div className="text-[11px] text-slate-500 dark:text-[#BFC4CE] mt-0.5 tabular-nums">
+                                                {isDone ? "Completed" : "In progress"} · {accText}
+                                              </div>
+                                            </div>
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                );
+                              })
+                            )}
+                          </div>
+                        </div>
+                      )}
+
                       {(scope === "adaptive" ||
                         scope === "weak-spots" ||
                         scope === "timed-blitz") && (
@@ -1296,11 +1626,12 @@ export const QuizView: React.FC<QuizViewProps> = ({
                               <span className="font-mono tabular-nums">12 Qs · 90s</span>
                             </div>
                           ) : (
-                            <div className="grid grid-cols-3 gap-2">
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                               {[
                                 { cnt: 5, tag: "Quick" },
                                 { cnt: 8, tag: "Standard" },
                                 { cnt: 12, tag: "Deep" },
+                                { cnt: 20, tag: "Marathon" },
                               ].map((opt) => {
                                 const active = questionCount === opt.cnt;
                                 return (
@@ -1371,7 +1702,8 @@ export const QuizView: React.FC<QuizViewProps> = ({
                         <button
                           type="button"
                           onClick={() => setWizardStep(3)}
-                          className="w-full sm:w-auto min-h-[48px] flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 dark:bg-[#8BBEFF] dark:hover:bg-[#73aef8] text-white dark:text-[#08090D] font-bold text-sm shadow-xs transition-colors cursor-pointer whitespace-nowrap"
+                          disabled={scope === "custom-topics" && customLessonIds.length === 0}
+                          className="w-full sm:w-auto min-h-[48px] flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 dark:bg-[#8BBEFF] dark:hover:bg-[#73aef8] text-white dark:text-[#08090D] font-bold text-sm shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
                         >
                           <span>Next: Review Plan</span>
                           <ArrowRight className="w-4 h-4" />
@@ -1423,8 +1755,13 @@ export const QuizView: React.FC<QuizViewProps> = ({
 
                       {/* Included Lessons Grid */}
                       <div className="space-y-2.5">
-                        <div className="text-xs font-bold text-slate-600 dark:text-[#BFC4CE]">
-                          Lessons in this session
+                        <div className="flex items-center justify-between gap-2 text-xs font-bold text-slate-600 dark:text-[#BFC4CE]">
+                          <span>Lessons in this session</span>
+                          {previewPlan.targetLessonIds.length > 6 && (
+                            <span className="font-medium tabular-nums">
+                              Showing 6 of {previewPlan.targetLessonIds.length}
+                            </span>
+                          )}
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                           {previewPlan.targetLessonIds.slice(0, 6).map((lid) => {
@@ -1486,7 +1823,8 @@ export const QuizView: React.FC<QuizViewProps> = ({
                         <button
                           type="button"
                           onClick={() => startQuiz()}
-                          className="w-full sm:w-auto min-h-[48px] flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 dark:bg-[#8BBEFF] dark:hover:bg-[#73aef8] text-white dark:text-[#08090D] font-bold text-sm shadow-sm transition-colors cursor-pointer whitespace-nowrap"
+                          disabled={previewPlan.questions.length === 0}
+                          className="w-full sm:w-auto min-h-[48px] flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 dark:bg-[#8BBEFF] dark:hover:bg-[#73aef8] text-white dark:text-[#08090D] font-bold text-sm shadow-sm transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
                         >
                           <Play className="w-4 h-4 fill-current" />
                           <span>Start Quiz ({previewPlan.questions.length} Qs)</span>
@@ -2542,13 +2880,28 @@ export const QuizView: React.FC<QuizViewProps> = ({
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleToggleAllTopicModules}
-                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-[#252933] text-xs font-semibold text-blue-600 dark:text-[#8BBEFF] cursor-pointer whitespace-nowrap"
-                >
-                  {allTopicModulesExpanded ? "Collapse all modules" : "Expand all modules"}
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setScope("custom-topics");
+                      setActiveTab("quiz");
+                      setStage("setup");
+                      setWizardStep(2);
+                    }}
+                    className="min-h-[44px] flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 dark:bg-[#8BBEFF] dark:hover:bg-[#73aef8] text-xs font-bold text-white dark:text-[#08090D] cursor-pointer whitespace-nowrap"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    <span>Custom Mix</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleAllTopicModules}
+                    className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-[#252933] text-xs font-semibold text-blue-600 dark:text-[#8BBEFF] cursor-pointer whitespace-nowrap"
+                  >
+                    {allTopicModulesExpanded ? "Collapse all modules" : "Expand all modules"}
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-2 sm:flex items-center gap-1 p-1 bg-slate-100 dark:bg-[#08090D] border border-slate-200 dark:border-slate-800 rounded-xl">
@@ -2835,6 +3188,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
                       [
                         { id: "all", label: "All Modes" },
                         { id: "adaptive", label: "Recommended" },
+                        { id: "custom-topics", label: "Custom" },
                         { id: "current-lesson", label: "Lesson" },
                         { id: "module", label: "Module" },
                         { id: "weak-spots", label: "Mistakes" },

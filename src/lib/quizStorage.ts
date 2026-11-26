@@ -6,6 +6,7 @@ import {
 
 export type QuizScope =
   | "adaptive"
+  | "custom-topics"
   | "current-lesson"
   | "module"
   | "weak-spots"
@@ -53,6 +54,55 @@ export interface QuizSessionRecord {
 
 const KEY_MASTERY = "milkypy_quiz_mastery_v1";
 const KEY_HISTORY = "milkypy_quiz_history_v1";
+const KEY_RECENT_QUESTIONS = "milkypy_seen_quiz_sigs_v1";
+export const MAX_RECENT_QUESTIONS = 150;
+
+export function loadRecentQuizQuestions(): string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(KEY_RECENT_QUESTIONS);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((x): x is string => typeof x === "string").slice(-MAX_RECENT_QUESTIONS);
+      }
+    }
+  } catch {
+    // ignore storage read errors
+  }
+  return [];
+}
+
+export function saveRecentQuizQuestions(recent: string[]): string[] {
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  // Iterate from end so the most recent position of any signature is preserved at the tail
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const sig = recent[i];
+    if (sig && !seen.has(sig)) {
+      seen.add(sig);
+      deduped.push(sig);
+    }
+  }
+  deduped.reverse();
+  const bounded = deduped.slice(-MAX_RECENT_QUESTIONS);
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(KEY_RECENT_QUESTIONS, JSON.stringify(bounded));
+    } catch {
+      // ignore quota errors
+    }
+  }
+  return bounded;
+}
+
+export function appendRecentQuizQuestions(
+  current: string[],
+  additions: string[]
+): string[] {
+  if (additions.length === 0) return current;
+  return saveRecentQuizQuestions([...current, ...additions]);
+}
 
 export function loadLessonMastery(): Record<string, LessonMasteryRecord> {
   try {
@@ -159,6 +209,7 @@ export async function clearAllQuizTracking(): Promise<void> {
   try {
     localStorage.removeItem(KEY_MASTERY);
     localStorage.removeItem(KEY_HISTORY);
+    localStorage.removeItem(KEY_RECENT_QUESTIONS);
   } catch {
     // ignore
   }

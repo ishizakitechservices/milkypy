@@ -246,8 +246,48 @@ function formatInsertText(insert: string, type: string): string {
   return insert.replace(/\$\{\d+:?([^}]*)\}/g, "$1");
 }
 
-export function getCompletions(code: string, cursorOffset: number): AutocompleteItem[] {
+function isInsideCommentOrString(lineBeforeCursor: string): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < lineBeforeCursor.length; i++) {
+    const ch = lineBeforeCursor[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && (inSingle || inDouble)) {
+      escaped = true;
+      continue;
+    }
+    if (!inSingle && !inDouble && ch === "#") {
+      return true;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+    } else if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+    }
+  }
+
+  return inSingle || inDouble;
+}
+
+export function getCompletions(
+  code: string,
+  cursorOffset: number,
+  options?: { manualTrigger?: boolean }
+): AutocompleteItem[] {
+  const manual = Boolean(options?.manualTrigger);
   const textBeforeCursor = code.slice(0, cursorOffset);
+  const lastNewlineIdx = textBeforeCursor.lastIndexOf("\n");
+  const currentLineBeforeCursor = textBeforeCursor.slice(lastNewlineIdx + 1);
+
+  if (!manual && isInsideCommentOrString(currentLineBeforeCursor)) {
+    return [];
+  }
+
   const matches: AutocompleteItem[] = [];
 
   // Check if we are doing a member access (dot notation)
@@ -319,29 +359,34 @@ export function getCompletions(code: string, cursorOffset: number): Autocomplete
       }
     }
 
-    // Sort: starting matches first, then limit to 10
-    return matches.slice(0, 10);
+    const dotResults = matches.slice(0, 10);
+    if (!manual && dotResults.length === 1 && dotResults[0].label.toLowerCase() === prefix && prefix.length > 0) {
+      return [];
+    }
+    return dotResults;
   }
 
   // Fallback: Normal word autocomplete
-  const words = textBeforeCursor.split(/[\s,()\[\]{}:;+\-*/%&|^~<>=!.]+/);
-  const currentWord = words[words.length - 1] || "";
+  const wordMatch = currentLineBeforeCursor.match(/([a-zA-Z_][a-zA-Z0-9_]*)$/);
+  const currentWord = wordMatch ? wordMatch[1] : "";
 
-  if (currentWord.length < 1) {
+  const minLength = manual ? 1 : 2;
+  if (currentWord.length < minLength) {
     return [];
   }
 
   const lowerWord = currentWord.toLowerCase();
 
-  // 1. Snippets
-  for (const snip of PYTHON_SNIPPETS) {
-    if (snip.label.toLowerCase().includes(lowerWord)) {
+  // 1. User variables & functions from current code (prioritized so coder's own names appear first)
+  const userVars = extractUserSymbols(code);
+  for (const sym of userVars) {
+    if (sym.name.toLowerCase().startsWith(lowerWord) && sym.name !== currentWord) {
       matches.push({
-        label: snip.label,
-        type: "snippet",
-        detail: snip.detail,
-        insertText: formatInsertText(snip.insertText, "snippet"),
-        description: "Code Snippet",
+        label: sym.name,
+        type: sym.type as any,
+        detail: `User Defined ${sym.type}`,
+        insertText: sym.name,
+        description: sym.type,
       });
     }
   }
@@ -372,7 +417,25 @@ export function getCompletions(code: string, cursorOffset: number): Autocomplete
     }
   }
 
-  // 4. Standard Modules list
+  // 4. Snippets (strict prefix match unless manual)
+  for (const snip of PYTHON_SNIPPETS) {
+    const labelLow = snip.label.toLowerCase();
+    const detailLow = snip.detail.toLowerCase();
+    const matched = manual
+      ? labelLow.includes(lowerWord) || detailLow.includes(lowerWord)
+      : labelLow.startsWith(lowerWord) || detailLow.startsWith(lowerWord);
+    if (matched) {
+      matches.push({
+        label: snip.label,
+        type: "snippet",
+        detail: snip.detail,
+        insertText: formatInsertText(snip.insertText, "snippet"),
+        description: "Code Snippet",
+      });
+    }
+  }
+
+  // 5. Standard Modules list
   for (const mod of PYTHON_MODULE_ITEMS) {
     if (mod.name.toLowerCase().startsWith(lowerWord)) {
       matches.push({
@@ -385,22 +448,8 @@ export function getCompletions(code: string, cursorOffset: number): Autocomplete
     }
   }
 
-  // 5. User variables & functions from current code
-  const userVars = extractUserSymbols(code);
-  for (const sym of userVars) {
-    if (sym.name.toLowerCase().startsWith(lowerWord) && sym.name !== currentWord) {
-      matches.push({
-        label: sym.name,
-        type: sym.type as any,
-        detail: `User Defined ${sym.type}`,
-        insertText: sym.name,
-        description: sym.type,
-      });
-    }
-  }
-
-  // Substring fallback search (for lower exact matches)
-  if (matches.length < 10) {
+  // Substring fallback search only for 3+ characters
+  if (matches.length < 8 && currentWord.length >= 3) {
     for (const builtin of PYTHON_BUILTINS) {
       if (builtin.name.toLowerCase().includes(lowerWord) && !matches.some(m => m.label === builtin.name)) {
         matches.push({
@@ -410,12 +459,17 @@ export function getCompletions(code: string, cursorOffset: number): Autocomplete
           insertText: formatInsertText(builtin.insert, "builtin"),
           description: "Built-in Function (fuzzy)",
         });
-        if (matches.length >= 10) break;
+        if (matches.length >= 8) break;
       }
     }
   }
 
-  return matches.slice(0, 10);
+  const finalResults = matches.slice(0, 8);
+  // If user already typed the exact single matching keyword/builtin/symbol, hide popup automatically
+  if (!manual && finalResults.length === 1 && finalResults[0].label === currentWord) {
+    return [];
+  }
+  return finalResults;
 }
 
 function inferVariableType(varName: string, code: string): "list" | "dict" | "str" | "set" | "other" {

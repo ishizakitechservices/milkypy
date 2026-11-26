@@ -27,6 +27,8 @@ interface CodeEditorProps {
   errorLine?: number | null;
 }
 
+const AUTOSUGGEST_STORAGE_KEY = "milkypy_editor_autosuggest";
+
 export const CodeEditor: React.FC<CodeEditorProps> = ({
   code,
   onChange,
@@ -42,6 +44,15 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   const [suggestions, setSuggestions] = useState<AutocompleteItem[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [showAutocomplete, setShowAutocomplete] = useState(false);
+  const [userNavigatedAutocomplete, setUserNavigatedAutocomplete] = useState(false);
+  const [autocompleteEnabled, setAutocompleteEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(AUTOSUGGEST_STORAGE_KEY);
+      return saved === null ? true : saved !== "false";
+    } catch {
+      return true;
+    }
+  });
   const [autocompletePos, setAutocompletePos] = useState({ top: 0, left: 0 });
 
   // Type Hints Hover Tooltip State
@@ -52,10 +63,27 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   const [showTypeHintsModal, setShowTypeHintsModal] = useState(false);
   const hoverTimeoutRef = useRef<any>(null);
   const closeTimeoutRef = useRef<any>(null);
+  const blurTimeoutRef = useRef<any>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const preRef = useRef<HTMLPreElement>(null);
   const lineNumbersRef = useRef<HTMLDivElement>(null);
+
+  const toggleAutocompleteEnabled = () => {
+    setAutocompleteEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(AUTOSUGGEST_STORAGE_KEY, String(next));
+      } catch {
+        // ignore storage failures
+      }
+      if (!next) {
+        setShowAutocomplete(false);
+        setUserNavigatedAutocomplete(false);
+      }
+      return next;
+    });
+  };
 
   // Drag and Drop File Support
   const [isDragging, setIsDragging] = useState(false);
@@ -149,8 +177,12 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     if (textareaRef.current && lineNumbersRef.current) {
       lineNumbersRef.current.scrollTop = textareaRef.current.scrollTop;
     }
-    // Dismiss type hint overlay on scroll
+    // Dismiss overlays on scroll so menus never float over wrong lines
     setTypeHintState(null);
+    if (showAutocomplete) {
+      setShowAutocomplete(false);
+      setUserNavigatedAutocomplete(false);
+    }
   };
 
   // Detect hovering over Python built-in functions
@@ -289,6 +321,14 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     const newText = e.target.value;
     onChange(newText);
 
+    if (!autocompleteEnabled) {
+      if (showAutocomplete) {
+        setShowAutocomplete(false);
+        setUserNavigatedAutocomplete(false);
+      }
+      return;
+    }
+
     // Check autocomplete suggestions
     if (textareaRef.current) {
       const cursorOffset = textareaRef.current.selectionStart;
@@ -296,9 +336,11 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
       if (comps.length > 0) {
         setSuggestions(comps);
         setSelectedIndex(0);
+        setUserNavigatedAutocomplete(false);
         setShowAutocomplete(true);
       } else {
         setShowAutocomplete(false);
+        setUserNavigatedAutocomplete(false);
       }
     }
   };
@@ -315,25 +357,31 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     const match = textBefore.match(/[a-zA-Z0-9_]+$/);
     const wordLength = match ? match[0].length : 0;
 
+    let insertText = item.insertText;
+    if (insertText.endsWith(" ") && textAfter.startsWith(" ")) {
+      insertText = insertText.slice(0, -1);
+    }
+
     const newCode =
-      code.slice(0, start - wordLength) + item.insertText + textAfter;
+      code.slice(0, start - wordLength) + insertText + textAfter;
     onChange(newCode);
 
     setShowAutocomplete(false);
+    setUserNavigatedAutocomplete(false);
 
     // Set cursor position after insertion
     setTimeout(() => {
       textarea.focus();
-      let newCursor = start - wordLength + item.insertText.length;
-      
+      let newCursor = start - wordLength + insertText.length;
+
       // Smart cursor placement: if there is a parenthesis in the inserted text, place the cursor inside it
-      const openParenIdx = item.insertText.indexOf("(");
-      if (openParenIdx !== -1 && item.insertText.endsWith(")")) {
-        // Position inside parenthesis
+      const openParenIdx = insertText.indexOf("(");
+      if (openParenIdx !== -1 && insertText.endsWith(")")) {
         newCursor = start - wordLength + openParenIdx + 1;
       }
-      
+
       textarea.setSelectionRange(newCursor, newCursor);
+      syncCursorLine(textarea);
     }, 10);
   };
 
@@ -345,7 +393,6 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
       onRun();
       return;
     }
-
 
     // Auto-Format shortcut: Shift + Alt + F or Ctrl + Alt + F
     if (
@@ -360,14 +407,17 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
       return;
     }
 
-    // Manual autocomplete trigger: Ctrl + Space
+    // Manual autocomplete trigger: Ctrl + Space (works even if Auto toggle is Off)
     if ((e.ctrlKey || e.metaKey) && e.key === " ") {
       e.preventDefault();
       if (textareaRef.current) {
-        const comps = getCompletions(code, textareaRef.current.selectionStart);
+        const comps = getCompletions(code, textareaRef.current.selectionStart, {
+          manualTrigger: true,
+        });
         if (comps.length > 0) {
           setSuggestions(comps);
           setSelectedIndex(0);
+          setUserNavigatedAutocomplete(false);
           setShowAutocomplete(true);
         }
       }
@@ -377,24 +427,39 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     if (showAutocomplete && suggestions.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
+        setUserNavigatedAutocomplete(true);
         setSelectedIndex((prev) => (prev + 1) % suggestions.length);
         return;
       }
       if (e.key === "ArrowUp") {
         e.preventDefault();
+        setUserNavigatedAutocomplete(true);
         setSelectedIndex(
           (prev) => (prev - 1 + suggestions.length) % suggestions.length
         );
         return;
       }
-      if (e.key === "Enter" || e.key === "Tab") {
+      if (e.key === "Tab" && !e.shiftKey) {
+        e.preventDefault();
+        applyAutocomplete(suggestions[selectedIndex]);
+        return;
+      }
+      // Only accept with Enter when the user explicitly navigated suggestions with Arrow keys;
+      // otherwise let Enter insert a normal newline so typing never gets hijacked.
+      if (e.key === "Enter" && userNavigatedAutocomplete) {
         e.preventDefault();
         applyAutocomplete(suggestions[selectedIndex]);
         return;
       }
       if (e.key === "Escape") {
+        e.preventDefault();
         setShowAutocomplete(false);
+        setUserNavigatedAutocomplete(false);
         return;
+      }
+      if (e.key === " ") {
+        setShowAutocomplete(false);
+        setUserNavigatedAutocomplete(false);
       }
     }
 
@@ -448,6 +513,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
         const newCode = code.slice(0, start) + insertion + code.slice(end);
         onChange(newCode);
         setShowAutocomplete(false);
+        setUserNavigatedAutocomplete(false);
         setTimeout(() => {
           const nextPos = start + insertion.length;
           textarea.selectionStart = textarea.selectionEnd = nextPos;
@@ -558,6 +624,34 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {!readOnly && (
+            <button
+              id="editor-btn-autosuggest"
+              type="button"
+              onClick={toggleAutocompleteEnabled}
+              aria-pressed={autocompleteEnabled}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer touch-target ${
+                autocompleteEnabled
+                  ? "text-slate-700 dark:text-[#F3F4F6] bg-slate-200/70 dark:bg-white/10 hover:bg-slate-200 dark:hover:bg-white/15"
+                  : "text-slate-400 dark:text-[#BFC4CE]/60 hover:text-slate-700 dark:hover:text-[#F3F4F6] hover:bg-slate-200/60 dark:hover:bg-white/10"
+              }`}
+              title={
+                autocompleteEnabled
+                  ? "Auto-suggestions On (click to turn off; Ctrl+Space still works)"
+                  : "Auto-suggestions Off (click to turn on)"
+              }
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  autocompleteEnabled
+                    ? "bg-emerald-500 dark:bg-[#65D9A3]"
+                    : "bg-slate-400 dark:bg-slate-600"
+                }`}
+              />
+              <span>Auto</span>
+            </button>
+          )}
+
           <button
             id="editor-btn-typehints"
             type="button"
@@ -632,33 +726,64 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
         </div>
       </div>
 
-      {/* Mobile Python Quick-Keys Accessory Bar (< lg only) */}
+      {/* Mobile Non-Blocking Accessory Bar (< lg only): swaps between quick-keys and tap-to-insert suggestion chips */}
       {!readOnly && (
-        <div className="lg:hidden flex items-center gap-1 px-2 py-1.5 bg-slate-50 dark:bg-[#11131A] border-b border-slate-200/80 dark:border-white/10 overflow-x-auto no-scrollbar select-none shrink-0">
-          {[
-            { label: "Tab", insert: "    " },
-            { label: "( )", insert: "()", offset: 1 },
-            { label: "[ ]", insert: "[]", offset: 1 },
-            { label: "{ }", insert: "{}", offset: 1 },
-            { label: '" "', insert: '""', offset: 1 },
-            { label: "' '", insert: "''", offset: 1 },
-            { label: ":", insert: ":" },
-            { label: "=", insert: "=" },
-            { label: "#", insert: "# " },
-            { label: "_", insert: "_" },
-            { label: ".", insert: "." },
-            { label: ",", insert: ", " },
-          ].map((item) => (
-            <button
-              key={item.label}
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => insertQuickKey(item.insert, item.offset)}
-              className="min-w-[36px] min-h-[32px] px-2 rounded-md bg-white dark:bg-[#252933] hover:bg-slate-100 dark:hover:bg-[#353A46] border border-slate-200 dark:border-white/10 text-slate-700 dark:text-[#F3F4F6] font-mono text-[11px] font-semibold shrink-0 cursor-pointer active:scale-95 transition-transform"
-            >
-              {item.label}
-            </button>
-          ))}
+        <div className="lg:hidden flex items-center gap-1.5 px-2 py-1.5 bg-slate-50 dark:bg-[#11131A] border-b border-slate-200/80 dark:border-white/10 overflow-x-auto no-scrollbar select-none shrink-0">
+          {showAutocomplete && suggestions.length > 0 ? (
+            <>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setShowAutocomplete(false);
+                  setUserNavigatedAutocomplete(false);
+                }}
+                className="min-h-[32px] px-2 rounded-md bg-slate-200/80 dark:bg-[#252933] border border-slate-300 dark:border-white/15 text-slate-600 dark:text-[#BFC4CE] font-sans text-[11px] font-semibold shrink-0 cursor-pointer active:scale-95 transition-transform"
+                title="Dismiss suggestions and show symbol keys"
+              >
+                × Keys
+              </button>
+              {suggestions.slice(0, 6).map((item, idx) => (
+                <button
+                  key={`${item.label}-${idx}`}
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applyAutocomplete(item)}
+                  className="min-h-[32px] px-2.5 rounded-md bg-blue-50 dark:bg-[#8BBEFF]/15 hover:bg-blue-100 dark:hover:bg-[#8BBEFF]/25 border border-blue-200 dark:border-[#8BBEFF]/30 text-blue-700 dark:text-[#8BBEFF] font-mono text-[11px] font-semibold shrink-0 cursor-pointer active:scale-95 transition-transform flex items-center gap-1"
+                >
+                  <span>{item.label}</span>
+                  {item.insertText.includes("(") && (
+                    <span className="opacity-65 font-normal">()</span>
+                  )}
+                </button>
+              ))}
+            </>
+          ) : (
+            [
+              { label: "Tab", insert: "    " },
+              { label: "( )", insert: "()", offset: 1 },
+              { label: "[ ]", insert: "[]", offset: 1 },
+              { label: "{ }", insert: "{}", offset: 1 },
+              { label: '" "', insert: '""', offset: 1 },
+              { label: "' '", insert: "''", offset: 1 },
+              { label: ":", insert: ":" },
+              { label: "=", insert: "=" },
+              { label: "#", insert: "# " },
+              { label: "_", insert: "_" },
+              { label: ".", insert: "." },
+              { label: ",", insert: ", " },
+            ].map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => insertQuickKey(item.insert, item.offset)}
+                className="min-w-[36px] min-h-[32px] px-2 rounded-md bg-white dark:bg-[#252933] hover:bg-slate-100 dark:hover:bg-[#353A46] border border-slate-200 dark:border-white/10 text-slate-700 dark:text-[#F3F4F6] font-mono text-[11px] font-semibold shrink-0 cursor-pointer active:scale-95 transition-transform"
+              >
+                {item.label}
+              </button>
+            ))
+          )}
         </div>
       )}
 
@@ -714,8 +839,22 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
               handleTextChange(e);
               syncCursorLine(e.currentTarget);
             }}
+            onFocus={() => {
+              if (blurTimeoutRef.current) {
+                clearTimeout(blurTimeoutRef.current);
+                blurTimeoutRef.current = null;
+              }
+            }}
+            onBlur={() => {
+              blurTimeoutRef.current = setTimeout(() => {
+                setShowAutocomplete(false);
+                setUserNavigatedAutocomplete(false);
+              }, 150);
+            }}
             onClick={(e) => {
               setTypeHintState(null);
+              setShowAutocomplete(false);
+              setUserNavigatedAutocomplete(false);
               syncCursorLine(e.currentTarget);
             }}
             onKeyUp={(e) => syncCursorLine(e.currentTarget)}
@@ -725,7 +864,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
             }}
             onScroll={handleScroll}
             readOnly={readOnly}
-            placeholder="# Write Python code here... (Press Ctrl+Space for Autocomplete)"
+            placeholder="# Write Python code here..."
             spellCheck={false}
             autoCapitalize="none"
             autoComplete="off"
@@ -743,21 +882,24 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
           )}
         </div>
 
-        {/* Autocomplete Popup Menu */}
+        {/* Desktop-Only Autocomplete Popup Menu (mobile uses non-blocking bar above) */}
         {showAutocomplete && suggestions.length > 0 && (
           <div
-            className="absolute z-50 w-72 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shadow-2xl overflow-hidden text-xs"
+            className="hidden lg:block absolute z-50 w-72 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shadow-2xl overflow-hidden text-xs"
             style={{ top: autocompletePos.top, left: autocompletePos.left }}
           >
             <div className="px-3 py-1.5 bg-slate-50/80 dark:bg-slate-950/40 backdrop-blur-sm text-[10px] text-slate-500 dark:text-slate-400 font-sans font-semibold border-b border-slate-200/60 dark:border-slate-800/80 flex justify-between select-none tracking-wide">
               <span>Suggestions</span>
-              <span className="text-[9px] text-slate-400 font-sans font-normal">↑↓ • Tab/Enter</span>
+              <span className="text-[9px] text-slate-400 font-sans font-normal">
+                {userNavigatedAutocomplete ? "Enter/Tab insert • Esc hide" : "Tab insert • ↑↓ pick • Esc hide"}
+              </span>
             </div>
             <div className="max-h-48 overflow-y-auto py-1 scrollbar-thin scrollbar-thumb-slate-200 dark:scrollbar-thumb-slate-800 scrollbar-track-transparent">
               {suggestions.map((item, idx) => (
                 <button
                   key={idx}
                   type="button"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => applyAutocomplete(item)}
                   className={`w-full text-left px-3 py-1.5 flex items-center justify-between font-mono transition-colors ${
                     idx === selectedIndex
