@@ -5,8 +5,114 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidUsername(name) {
+      return name is string && name.size() >= 2 && name.size() <= 32 && name.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     function incoming() {
       return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidAccount(data, userId) {
+      return data.keys().hasAll(['userId', 'username', 'passwordHash', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'username', 'email', 'passwordHash', 'createdAt', 'updatedAt'])
+        && data.userId == userId
+        && isValidUsername(data.userId)
+        && data.username == data.userId
+        && data.passwordHash is string
+        && data.passwordHash.size() >= 4
+        && data.passwordHash.size() <= 200
+        && data.createdAt is number
+        && (!('email' in data) || (data.email is string && data.email.size() <= 120))
+        && (!('updatedAt' in data) || data.updatedAt is number);
+    }
+
+    function isValidEmailIndex(data) {
+      return data.keys().hasAll(['userId', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'createdAt'])
+        && isValidUsername(data.userId)
+        && data.createdAt is number;
+    }
+
+    function isValidStudentAccount(data, userId) {
+      return data.keys().hasAll(['userId', 'passwordHash', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'passwordHash', 'createdAt', 'updatedAt'])
+        && data.userId == userId
+        && isValidUsername(data.userId)
+        && data.passwordHash is string
+        && data.passwordHash.size() >= 4
+        && data.passwordHash.size() <= 200
+        && data.createdAt is number
+        && (!('updatedAt' in data) || data.updatedAt is number);
+    }
+
+    function isValidCloudFile(data, fileId) {
+      return data.keys().hasAll(['id', 'userId', 'name', 'code', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'name', 'code', 'updatedAt'])
+        && data.id == fileId
+        && isValidUsername(data.userId)
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && data.code is string
+        && data.code.size() <= 200000
+        && data.updatedAt is number;
+    }
+
+    function isValidSharedSnippet(data, snippetId) {
+      return data.keys().hasAll(['id', 'code', 'createdAt'])
+        && data.keys().hasOnly(['id', 'title', 'code', 'createdAt', 'author'])
+        && data.id == snippetId
+        && data.code is string
+        && data.code.size() >= 1
+        && data.code.size() <= 100000
+        && data.createdAt is number
+        && (!('title' in data) || (data.title is string && data.title.size() <= 160))
+        && (!('author' in data) || (data.author is string && data.author.size() <= 80));
+    }
+
+    function isValidFeedback(data, feedbackId) {
+      return data.keys().hasAll(['id', 'category', 'message', 'recipient', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'category', 'subject', 'message', 'senderName',
+          'senderEmail', 'username', 'context', 'recipient', 'emailed', 'createdAt'
+        ])
+        && data.id == feedbackId
+        && data.category is string
+        && data.category in ['bug', 'feature', 'lesson', 'general']
+        && data.message is string
+        && data.message.size() >= 5
+        && data.message.size() <= 2000
+        && data.recipient is string
+        && data.recipient.size() >= 3
+        && data.recipient.size() <= 120
+        && data.recipient.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$')
+        && data.createdAt is number
+        && (!('subject' in data) || (data.subject is string && data.subject.size() <= 140))
+        && (!('senderName' in data) || (data.senderName is string && data.senderName.size() <= 80))
+        && (!('senderEmail' in data) || (data.senderEmail is string && data.senderEmail.size() <= 120))
+        && (!('username' in data) || (data.username is string && data.username.size() <= 32))
+        && (!('context' in data) || (data.context is string && data.context.size() <= 300))
+        && (!('emailed' in data) || data.emailed is bool);
+    }
+
+    function isValidChatMessage(data, messageId) {
+      return data.keys().hasAll(['id', 'userId', 'content', 'channel', 'createdAt'])
+        && data.keys().hasOnly(['id', 'userId', 'content', 'channel', 'codeSnippet', 'createdAt'])
+        && data.id == messageId
+        && isValidUsername(data.userId)
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 4000
+        && data.channel is string
+        && data.channel.size() >= 1
+        && data.channel.size() <= 64
+        && data.createdAt is number
+        && (!('codeSnippet' in data) || (data.codeSnippet is string && data.codeSnippet.size() <= 20000));
     }
 
     // Default safety catch-all
@@ -14,63 +120,74 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // Student login accounts (no collection listing allowed; immutable once created)
-    match /student_accounts/{userId} {
+    // Global user accounts (no collection listing allowed)
+    match /accounts/{userId} {
       allow get: if isValidId(userId);
       allow list: if false;
-      allow create: if isValidId(userId)
-                    && incoming().keys().hasAll(['userId', 'passwordHash', 'createdAt'])
-                    && incoming().keys().hasOnly(['userId', 'passwordHash', 'createdAt', 'updatedAt'])
-                    && incoming().userId == userId
-                    && incoming().userId.size() >= 2
-                    && incoming().userId.size() <= 32
-                    && incoming().passwordHash is string
-                    && incoming().passwordHash.size() >= 4
-                    && incoming().passwordHash.size() <= 128
-                    && incoming().createdAt is number;
+      allow create: if isValidId(userId) && isValidAccount(incoming(), userId);
+      allow update: if isValidId(userId)
+                    && isValidAccount(incoming(), userId)
+                    && incoming().userId == existing().userId
+                    && incoming().username == existing().username
+                    && incoming().createdAt == existing().createdAt
+                    && incoming().diff(existing()).affectedKeys().hasOnly(['passwordHash', 'email', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Opaque SHA-256 email index mapping hashed emails to canonical usernames
+    match /email_index/{emailHash} {
+      allow get: if isValidId(emailHash);
+      allow list: if false;
+      allow create: if isValidId(emailHash) && isValidEmailIndex(incoming());
       allow update, delete: if false;
     }
 
-    // User cloud files
+    // Legacy accounts (no collection listing allowed; supports migration upgrade)
+    match /student_accounts/{userId} {
+      allow get: if isValidId(userId);
+      allow list: if false;
+      allow create: if isValidId(userId) && isValidStudentAccount(incoming(), userId);
+      allow update: if isValidId(userId)
+                    && isValidStudentAccount(incoming(), userId)
+                    && incoming().userId == existing().userId
+                    && incoming().createdAt == existing().createdAt
+                    && incoming().diff(existing()).affectedKeys().hasOnly(['passwordHash', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // User cloud files (queried by userId or fetched by validated fileId)
     match /files/{fileId} {
-      allow read: if true;
-      allow create, update: if isValidId(fileId)
-                            && incoming().keys().hasAll(['id', 'userId', 'name', 'code', 'updatedAt'])
-                            && incoming().keys().hasOnly(['id', 'userId', 'name', 'code', 'updatedAt'])
-                            && incoming().id == fileId
-                            && isValidId(incoming().userId)
-                            && incoming().name is string
-                            && incoming().name.size() >= 1
-                            && incoming().name.size() <= 120
-                            && incoming().code is string
-                            && incoming().code.size() <= 200000
-                            && incoming().updatedAt is number;
+      allow get: if isValidId(fileId);
+      allow list: if resource.data.userId is string;
+      allow create: if isValidId(fileId) && isValidCloudFile(incoming(), fileId);
+      allow update: if isValidId(fileId)
+                    && isValidCloudFile(incoming(), fileId)
+                    && incoming().id == existing().id
+                    && incoming().userId == existing().userId
+                    && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'code', 'updatedAt']);
       allow delete: if isValidId(fileId);
+    }
+
+    // User feedback submissions routed to configured inbox (write-once dropbox)
+    match /feedback/{feedbackId} {
+      allow read: if false;
+      allow create: if isValidId(feedbackId) && isValidFeedback(incoming(), feedbackId);
+      allow update, delete: if false;
     }
 
     // Permanent shared Python code snippets
     match /shared_snippets/{snippetId} {
       allow get: if isValidId(snippetId);
       allow list: if false;
-      allow create: if isValidId(snippetId)
-                    && incoming().keys().hasAll(['id', 'code', 'createdAt'])
-                    && incoming().keys().hasOnly(['id', 'title', 'code', 'createdAt', 'author'])
-                    && incoming().id == snippetId
-                    && incoming().code is string
-                    && incoming().code.size() >= 1
-                    && incoming().code.size() <= 100000
-                    && incoming().createdAt is number;
+      allow create: if isValidId(snippetId) && isValidSharedSnippet(incoming(), snippetId);
       allow update, delete: if false;
     }
 
-    // Real-time community chat messages
+    // Community chat messages (legacy schema coverage, no open collection reads)
     match /chat_messages/{messageId} {
-      allow read: if true;
-      allow create: if isValidId(messageId)
-                    && incoming().keys().hasAll(['id', 'userId', 'content', 'channel', 'createdAt'])
-                    && incoming().keys().hasOnly(['id', 'userId', 'content', 'channel', 'codeSnippet', 'createdAt'])
-                    && incoming().content is string
-                    && incoming().content.size() <= 4000;
+      allow get: if isValidId(messageId);
+      allow list: if false;
+      allow create: if isValidId(messageId) && isValidChatMessage(incoming(), messageId);
       allow update, delete: if false;
     }
   }

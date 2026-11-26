@@ -98,8 +98,11 @@ export interface AutocompleteItem {
   description?: string;
 }
 
+export type FeedbackCategory = "bug" | "feature" | "lesson" | "general";
+
 export interface UserAccount {
-  userId: string;
+  username: string;
+  email?: string;
   loggedIn: boolean;
 }
 

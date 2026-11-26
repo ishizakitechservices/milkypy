@@ -4,11 +4,16 @@ interface WorkerEnv {
   ASSETS?: {
     fetch: (request: Request | string) => Promise<Response>;
   };
-  DEEPSEEK_API_KEY?: string;
+  WORKERS_AI_URL?: string;
   GEMINI_API_KEY?: string;
   GROQ_API_KEY?: string;
   AI_PRIMARY_PROVIDER?: string;
   DISABLE_CLOUD_AI?: string;
+  SESSION_SECRET?: string;
+  RESEND_API_KEY?: string;
+  CONTACT_TO_EMAIL?: string;
+  CONTACT_FROM_EMAIL?: string;
+  FEEDBACK_FROM_EMAIL?: string;
   [key: string]: unknown;
 }
 
@@ -24,8 +29,12 @@ function withSecurityHeaders(response: Response): Response {
   });
 }
 
+interface WorkerExecutionContext {
+  waitUntil: (promise: Promise<unknown>) => void;
+}
+
 export default {
-  async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+  async fetch(request: Request, env: WorkerEnv, ctx?: WorkerExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
     if (url.pathname.startsWith("/api/")) {
@@ -34,6 +43,7 @@ export default {
         request,
         env: env as unknown as Record<string, string | undefined>,
         params: { route },
+        waitUntil: ctx?.waitUntil ? ctx.waitUntil.bind(ctx) : undefined,
       });
       return withSecurityHeaders(apiRes);
     }

@@ -44,6 +44,7 @@ import {
   getOfflineChatReply,
 } from "../lib/offlineAiKnowledge";
 import { getApiUrl, fetchWithTimeout } from "../lib/apiConfig";
+import { askMilkypyAI, formatWorkersAiPrompt, stripDecorativeEmojis } from "../data/curriculum/aiCurriculumGuide";
 import { copyToClipboard } from "../lib/clipboard";
 import { CopyCodeButton } from "./CopyCodeButton";
 
@@ -71,10 +72,13 @@ interface AIAssistPanelProps {
 
 type TabType = "chat" | "debug" | "comments" | "explain" | "hint";
 
-const CLIENT_AI_DAILY_LIMIT = 25;
+const CLIENT_AI_DAILY_LIMIT = 20;
+const CLIENT_AI_COOLDOWN_MS = 500;
 const CLIENT_AI_USAGE_KEY = "milkypy_ai_daily_usage_v1";
-const CLIENT_AI_CACHE_PREFIX = "milkypy_ai_cache_v1:";
-const memPanelCache = new Map<string, unknown>();
+const CLIENT_AI_CACHE_PREFIX = "milkypy_ai_cache_v2:";
+const CLIENT_AI_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const memPanelCache = new Map<string, { data: unknown; timestamp: number }>();
+let lastCloudAiCallAt = 0;
 
 function hashPanelKey(input: string): string {
   let h = 2166136261;
@@ -87,15 +91,20 @@ function hashPanelKey(input: string): string {
 
 function readPanelCache<T>(rawKey: string): T | null {
   const key = `${CLIENT_AI_CACHE_PREFIX}${hashPanelKey(rawKey)}`;
-  if (memPanelCache.has(key)) {
-    return memPanelCache.get(key) as T;
+  const mem = memPanelCache.get(key);
+  if (mem && Date.now() - mem.timestamp < CLIENT_AI_CACHE_TTL_MS) {
+    return mem.data as T;
   }
   try {
-    const raw = sessionStorage.getItem(key);
+    const raw = localStorage.getItem(key);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as T;
-    memPanelCache.set(key, parsed);
-    return parsed;
+    const parsed = JSON.parse(raw) as { data: T; timestamp: number };
+    if (!parsed || Date.now() - (parsed.timestamp || 0) >= CLIENT_AI_CACHE_TTL_MS) {
+      localStorage.removeItem(key);
+      return null;
+    }
+    memPanelCache.set(key, { data: parsed.data, timestamp: parsed.timestamp });
+    return parsed.data;
   } catch {
     return null;
   }
@@ -103,13 +112,33 @@ function readPanelCache<T>(rawKey: string): T | null {
 
 function writePanelCache<T>(rawKey: string, value: T): void {
   const key = `${CLIENT_AI_CACHE_PREFIX}${hashPanelKey(rawKey)}`;
-  if (memPanelCache.size > 60) {
+  const entry = { data: value, timestamp: Date.now() };
+  if (memPanelCache.size > 50) {
     const first = memPanelCache.keys().next().value;
     if (first) memPanelCache.delete(first);
   }
-  memPanelCache.set(key, value);
+  memPanelCache.set(key, entry);
   try {
-    sessionStorage.setItem(key, JSON.stringify(value));
+    // Prune oldest persisted cache entries if many accumulate
+    const existingKeys: Array<{ key: string; ts: number }> = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(CLIENT_AI_CACHE_PREFIX)) {
+        try {
+          const parsed = JSON.parse(localStorage.getItem(k) || "{}") as { timestamp?: number };
+          existingKeys.push({ key: k, ts: parsed.timestamp || 0 });
+        } catch {
+          existingKeys.push({ key: k, ts: 0 });
+        }
+      }
+    }
+    if (existingKeys.length >= 40) {
+      existingKeys.sort((a, b) => a.ts - b.ts);
+      for (const old of existingKeys.slice(0, existingKeys.length - 35)) {
+        localStorage.removeItem(old.key);
+      }
+    }
+    localStorage.setItem(key, JSON.stringify(entry));
   } catch {
     // Ignore storage quota issues
   }
@@ -119,19 +148,27 @@ function getTodayDateStamp(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-function canUseDailyCloudAi(): boolean {
+function canUseDailyCloudAi(): { allowed: boolean; reason?: string } {
+  const now = Date.now();
+  if (now - lastCloudAiCallAt < CLIENT_AI_COOLDOWN_MS) {
+    return { allowed: false, reason: "Please wait a moment before sending another Cloud AI request." };
+  }
   try {
     const raw = localStorage.getItem(CLIENT_AI_USAGE_KEY);
-    if (!raw) return true;
+    if (!raw) return { allowed: true };
     const parsed = JSON.parse(raw) as { date?: string; count?: number };
-    if (parsed.date !== getTodayDateStamp()) return true;
-    return (parsed.count || 0) < CLIENT_AI_DAILY_LIMIT;
+    if (parsed.date !== getTodayDateStamp()) return { allowed: true };
+    if ((parsed.count || 0) >= CLIENT_AI_DAILY_LIMIT) {
+      return { allowed: false, reason: "Daily Cloud AI limit reached — using built-in Python guide." };
+    }
+    return { allowed: true };
   } catch {
-    return true;
+    return { allowed: true };
   }
 }
 
 function recordCloudAiCall(): void {
+  lastCloudAiCallAt = Date.now();
   try {
     const today = getTodayDateStamp();
     const raw = localStorage.getItem(CLIENT_AI_USAGE_KEY);
@@ -180,6 +217,7 @@ export const AIAssistPanel: React.FC<AIAssistPanelProps> = ({
 
   // Chat State
   const [chatMessages, setChatMessages] = useState<{ role: "user" | "model"; text: string }[]>([]);
+  const [streamingReply, setStreamingReply] = useState("");
   const [chatInput, setChatInput] = useState("");
   const chatEndRef = useRef<HTMLDivElement>(null);
 
@@ -224,6 +262,7 @@ export const AIAssistPanel: React.FC<AIAssistPanelProps> = ({
       activeAbortRef.current.abort();
       activeAbortRef.current = null;
     }
+    setStreamingReply("");
     setLoading(false);
   };
 
@@ -232,6 +271,7 @@ export const AIAssistPanel: React.FC<AIAssistPanelProps> = ({
       manualCancelRef.current = true;
       activeAbortRef.current.abort();
       activeAbortRef.current = null;
+      setStreamingReply("");
       setLoading(false);
     }
   }, [isOpen]);
@@ -361,9 +401,9 @@ export const AIAssistPanel: React.FC<AIAssistPanelProps> = ({
 
   useEffect(() => {
     if (activeTab === "chat" && chatEndRef.current) {
-      chatEndRef.current.scrollIntoView({ behavior: "smooth" });
+      chatEndRef.current.scrollIntoView({ behavior: streamingReply ? "auto" : "smooth" });
     }
-  }, [chatMessages, activeTab]);
+  }, [chatMessages, streamingReply, activeTab]);
 
   // Trigger Debug Request (cache + local-first for standard Python errors)
   const handleDebug = async (forceCloud = false) => {
@@ -402,9 +442,10 @@ export const AIAssistPanel: React.FC<AIAssistPanelProps> = ({
     setLoading(true);
     setErrorText(null);
 
-    if (!navigator.onLine || !canUseDailyCloudAi()) {
-      if (navigator.onLine && !canUseDailyCloudAi()) {
-        setErrorText("Daily Cloud AI limit reached — showing built-in Python diagnoser.");
+    const cloudCheck = navigator.onLine ? canUseDailyCloudAi() : { allowed: false };
+    if (!navigator.onLine || !cloudCheck.allowed) {
+      if (navigator.onLine && cloudCheck.reason) {
+        setErrorText(cloudCheck.reason);
       }
       const localResult = diagnoseOfflineError(code, errorMessage);
       setDebugResult(localResult);
@@ -485,9 +526,10 @@ export const AIAssistPanel: React.FC<AIAssistPanelProps> = ({
     setLoading(true);
     setErrorText(null);
 
-    if (!navigator.onLine || !canUseDailyCloudAi()) {
-      if (navigator.onLine && !canUseDailyCloudAi()) {
-        setErrorText("Daily Cloud AI limit reached — showing local structural comments.");
+    const cloudCheck = navigator.onLine ? canUseDailyCloudAi() : { allowed: false };
+    if (!navigator.onLine || !cloudCheck.allowed) {
+      if (navigator.onLine && cloudCheck.reason) {
+        setErrorText(cloudCheck.reason);
       }
       setCommentResult(buildOfflineComments());
       setLoading(false);
@@ -551,9 +593,10 @@ export const AIAssistPanel: React.FC<AIAssistPanelProps> = ({
     setLoading(true);
     setErrorText(null);
 
-    if (!navigator.onLine || !canUseDailyCloudAi()) {
-      if (navigator.onLine && !canUseDailyCloudAi()) {
-        setErrorText("Daily Cloud AI limit reached — showing built-in code breakdown.");
+    const cloudCheck = navigator.onLine ? canUseDailyCloudAi() : { allowed: false };
+    if (!navigator.onLine || !cloudCheck.allowed) {
+      if (navigator.onLine && cloudCheck.reason) {
+        setErrorText(cloudCheck.reason);
       }
       setExplainResult(explainOfflineCode(code));
       setLoading(false);
@@ -626,9 +669,10 @@ export const AIAssistPanel: React.FC<AIAssistPanelProps> = ({
     setLoading(true);
     setErrorText(null);
 
-    if (!navigator.onLine || !canUseDailyCloudAi()) {
-      if (navigator.onLine && !canUseDailyCloudAi()) {
-        setErrorText("Daily Cloud AI limit reached — showing local lesson hint.");
+    const cloudCheck = navigator.onLine ? canUseDailyCloudAi() : { allowed: false };
+    if (!navigator.onLine || !cloudCheck.allowed) {
+      if (navigator.onLine && cloudCheck.reason) {
+        setErrorText(cloudCheck.reason);
       }
       setHintResult({
         hint: `[Offline Hint] For ${lessonContext?.title || "this problem"}: Break the script into small steps. First, define the needed variables or inputs. Second, perform calculations with arithmetic/comparison operators. Third, use print() to verify intermediate values.`,
@@ -699,15 +743,41 @@ export const AIAssistPanel: React.FC<AIAssistPanelProps> = ({
       return;
     }
 
+    const firstTurnCacheKey =
+      chatMessages.length === 0
+        ? `chat|${lessonContext?.title || ""}|${clampClientText(code, 1600)}|${userText}`
+        : null;
+    if (firstTurnCacheKey) {
+      const cachedReply = readPanelCache<string>(firstTurnCacheKey);
+      if (cachedReply) {
+        const finalMessages = [...newMessages, { role: "model" as const, text: cachedReply }];
+        setChatMessages(finalMessages);
+        let updatedTitle = activeSessionTitle;
+        if (updatedTitle === "New Conversation" || !updatedTitle) {
+          updatedTitle = userText.length > 36 ? userText.substring(0, 36) + "..." : userText;
+          setActiveSessionTitle(updatedTitle);
+        }
+        saveAiChatSession({
+          id: activeSessionId,
+          title: updatedTitle,
+          timestamp: Date.now(),
+          messages: finalMessages,
+          codeSnippet: code ? code.substring(0, 300) : undefined,
+        }).then(() => reloadChatHistory()).catch(() => {});
+        return;
+      }
+    }
+
     if (activeAbortRef.current) activeAbortRef.current.abort();
     manualCancelRef.current = false;
     const controller = new AbortController();
     activeAbortRef.current = controller;
     setLoading(true);
 
-    if (!navigator.onLine || !canUseDailyCloudAi()) {
-      if (navigator.onLine && !canUseDailyCloudAi()) {
-        setErrorText("Daily Cloud AI limit reached — using on-device Python guide.");
+    const cloudCheck = navigator.onLine ? canUseDailyCloudAi() : { allowed: false };
+    if (!navigator.onLine || !cloudCheck.allowed) {
+      if (navigator.onLine && cloudCheck.reason) {
+        setErrorText(cloudCheck.reason);
       }
       const offlineReply = getOfflineChatReply(userText, code, lessonContext);
       const finalMessages = [...newMessages, { role: "model" as const, text: offlineReply }];
@@ -733,28 +803,90 @@ export const AIAssistPanel: React.FC<AIAssistPanelProps> = ({
 
     try {
       recordCloudAiCall();
+      setStreamingReply("");
       const recentWindow = newMessages.slice(-6).map((m, idx, arr) => ({
         role: m.role,
-        text: clampClientText(m.text, idx === arr.length - 1 ? 1200 : 750),
+        text: clampClientText(m.text, idx === arr.length - 1 ? 1000 : 650),
       }));
       const res = await fetchWithTimeout(getApiUrl("/api/ai/chat"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           messages: recentWindow,
-          code: clampClientText(code, 2200),
+          code: clampClientText(code, 1600),
           lessonContext,
+          stream: true,
         }),
-        timeoutMs: 45000,
+        timeoutMs: 25000,
         externalSignal: controller.signal,
       });
       const contentType = res.headers.get("content-type") || "";
-      if (!contentType.includes("application/json")) {
-        throw new Error("AI endpoint did not return JSON (check Cloudflare Workers API deployment or VITE_SERVER_URL).");
+      let replyText = "";
+
+      if (res.ok && contentType.includes("text/event-stream") && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let assembled = "";
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith("data:")) continue;
+            const payload = trimmed.slice(5).trim();
+            if (!payload || payload === "[DONE]") continue;
+            try {
+              const evt = JSON.parse(payload);
+              if (evt.error) {
+                throw new Error(evt.error);
+              }
+              if (typeof evt.delta === "string" && evt.delta) {
+                assembled += evt.delta;
+                setStreamingReply(assembled);
+              }
+              if (evt.done && typeof evt.text === "string") {
+                assembled = evt.text;
+              }
+            } catch (parseErr: any) {
+              if (parseErr instanceof SyntaxError) continue;
+              throw parseErr;
+            }
+          }
+        }
+        replyText = assembled.trim();
+      } else {
+        if (!contentType.includes("application/json")) {
+          // Static hosting fallback: try direct Workers AI endpoint before dropping to offline guide
+          const directPrompt = formatWorkersAiPrompt({
+            systemInstruction: lessonContext?.title
+              ? `You are Milky, a concise Python tutor. Lesson: ${lessonContext.title}. No emojis.`
+              : "You are Milky, a concise Python tutor. No emojis.",
+            messages: recentWindow,
+            prompt: code.trim() ? `Code:\n\`\`\`python\n${clampClientText(code, 1600)}\n\`\`\`` : "",
+          });
+          replyText = stripDecorativeEmojis(
+            await askMilkypyAI(directPrompt, { signal: controller.signal })
+          );
+        } else {
+          const data = await res.json();
+          if (!res.ok || !data.success) {
+            throw new Error(data.error || "Cloud AI unavailable — using on-device Python guide.");
+          }
+          replyText = data.text || data.reply || "";
+        }
       }
-      const data = await res.json();
-      const replyText = data.text || data.reply;
-      if (res.ok && data.success && replyText) {
+
+      if (replyText) {
+        if (firstTurnCacheKey) {
+          writePanelCache(firstTurnCacheKey, replyText);
+        }
+        setStreamingReply("");
         const finalMessages = [...newMessages, { role: "model" as const, text: replyText }];
         setChatMessages(finalMessages);
 
@@ -774,17 +906,17 @@ export const AIAssistPanel: React.FC<AIAssistPanelProps> = ({
           reloadChatHistory();
         }).catch((err) => console.warn("Failed to save chat to IndexedDB:", err));
       } else {
-        setErrorText(data.error || "Cloud AI unavailable — using on-device Python guide.");
-        const offlineReply = getOfflineChatReply(userText, code, lessonContext);
-        setChatMessages([...newMessages, { role: "model" as const, text: offlineReply }]);
+        throw new Error("Empty reply received — using on-device Python guide.");
       }
     } catch (e: any) {
       if (manualCancelRef.current) return;
+      setStreamingReply("");
       setErrorText(e?.message || "Cloud AI unavailable — using on-device Python guide.");
       const offlineReply = getOfflineChatReply(userText, code, lessonContext);
       setChatMessages([...newMessages, { role: "model" as const, text: offlineReply }]);
     } finally {
       if (activeAbortRef.current === controller) activeAbortRef.current = null;
+      setStreamingReply("");
       setLoading(false);
     }
   };
@@ -1428,20 +1560,42 @@ export const AIAssistPanel: React.FC<AIAssistPanelProps> = ({
                       ))
                     )}
                     {loading && (
-                      <div className="flex items-center justify-between gap-2 text-slate-500 text-xs p-2.5 rounded-lg bg-slate-100/70 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/70">
-                        <div className="flex items-center gap-2">
-                          <RotateCcw className="w-3.5 h-3.5 animate-spin text-blue-500" />
-                          <span>Writing answer...</span>
+                      streamingReply ? (
+                        <div className="flex flex-col max-w-[92%] p-3 rounded-2xl text-xs bg-slate-100 dark:bg-slate-800/90 text-slate-800 dark:text-slate-200 self-start mr-auto rounded-tl-sm border border-slate-200 dark:border-slate-700">
+                          <div className="flex items-center justify-between gap-3 mb-1">
+                            <span className="font-bold text-[10px] opacity-75 uppercase tracking-wider flex items-center gap-1.5">
+                              <span>Milky</span>
+                              <span className="inline-block w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse" />
+                            </span>
+                            <button
+                              type="button"
+                              onClick={handleCancelAiRequest}
+                              className="px-2 py-0.5 rounded bg-rose-600/15 hover:bg-rose-600/25 text-rose-600 dark:text-rose-400 text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                            >
+                              <Square className="w-2 h-2 fill-current" />
+                              <span>Stop</span>
+                            </button>
+                          </div>
+                          <div className="prose prose-sm dark:prose-invert max-w-none prose-pre:bg-slate-900 prose-pre:border prose-pre:border-slate-700 prose-p:leading-relaxed break-words">
+                            <ReactMarkdown>{streamingReply}</ReactMarkdown>
+                          </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={handleCancelAiRequest}
-                          className="px-2.5 py-1 rounded-md bg-rose-600/15 hover:bg-rose-600/25 text-rose-600 dark:text-rose-400 text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
-                        >
-                          <Square className="w-2.5 h-2.5 fill-current" />
-                          <span>Cancel</span>
-                        </button>
-                      </div>
+                      ) : (
+                        <div className="flex items-center justify-between gap-2 text-slate-500 text-xs p-2.5 rounded-lg bg-slate-100/70 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/70">
+                          <div className="flex items-center gap-2">
+                            <RotateCcw className="w-3.5 h-3.5 animate-spin text-blue-500" />
+                            <span>Starting reply...</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleCancelAiRequest}
+                            className="px-2.5 py-1 rounded-md bg-rose-600/15 hover:bg-rose-600/25 text-rose-600 dark:text-rose-400 text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                          >
+                            <Square className="w-2.5 h-2.5 fill-current" />
+                            <span>Cancel</span>
+                          </button>
+                        </div>
+                      )
                     )}
                     <div ref={chatEndRef} />
                   </div>

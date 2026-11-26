@@ -6,7 +6,8 @@ import { CurriculumView } from "./components/curriculum/CurriculumView";
 import { QuizView } from "./components/QuizView";
 import { GamesView } from "./components/GamesView";
 import { AIAssistPanel } from "./components/AIAssistPanel";
-import { StudentAuthModal } from "./components/StudentAuthModal";
+import { AuthModal } from "./components/StudentAuthModal";
+import { FeedbackModal } from "./components/FeedbackModal";
 import { OfflineIndicator } from "./components/OfflineIndicator";
 import { initPyodide } from "./lib/pyodideRunner";
 import { X } from "lucide-react";
@@ -26,13 +27,14 @@ export default function App() {
   const [pyodideProgress, setPyodideProgress] = useState<number>(100);
   const [pyodideStage, setPyodideStage] = useState<string>("Instant Python Ready");
 
-  // User Auth & Cloud Storage State
-  const [currentUser, setCurrentUser] = useState<string | null>(() => {
-    return localStorage.getItem("milkypy_user_id") || null;
-  });
+  // User Auth & Cloud Storage State (held in memory / HttpOnly session cookie — no localStorage auth tokens)
+  const [currentUser, setCurrentUser] = useState<string | null>(null);
+  const [currentUserEmail, setCurrentUserEmail] = useState<string | null>(null);
+  const [authToken, setAuthToken] = useState<string | null>(null);
   const [userFiles, setUserFiles] = useState<UserCloudFile[]>([]);
   const [activeFileId, setActiveFileId] = useState<string | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
+  const [feedbackModalOpen, setFeedbackModalOpen] = useState<boolean>(false);
 
   // AI Modal State
   const [aiModalOpen, setAiModalOpen] = useState(false);
@@ -123,30 +125,52 @@ export default function App() {
     handleInitPyodide(false);
   }, []);
 
-  // Fetch Cloud Files for Current User
-  const loadUserCloudFiles = async (userId: string) => {
-    try {
-      const res = await fetch(getApiUrl(`/api/user/files/${encodeURIComponent(userId)}`));
-      const ct = res.headers.get("content-type") || "";
-      if (!ct.includes("application/json")) return;
-      const data = await res.json();
-      if (data.success && Array.isArray(data.files)) {
-        setUserFiles(data.files);
-        if (data.files.length > 0) {
-          setActiveFileId(data.files[0].id);
-          setCurrentActiveCode(data.files[0].code);
-        }
-      }
-    } catch (e) {
-      console.warn("Failed to fetch cloud files:", e);
-    }
-  };
-
+  // Clear legacy localStorage ID if present and restore HttpOnly session on mount
   useEffect(() => {
-    if (currentUser) {
-      loadUserCloudFiles(currentUser);
+    try {
+      localStorage.removeItem("milkypy_user_id");
+    } catch {}
+
+    fetch(getApiUrl("/api/auth/me"), {
+      method: "GET",
+      credentials: "include",
+    })
+      .then(async (res) => {
+        const ct = res.headers.get("content-type") || "";
+        if (!res.ok || !ct.includes("application/json")) return null;
+        return res.json();
+      })
+      .then((data) => {
+        if (data?.success && data.authenticated && (data.username || data.userId)) {
+          const uname = data.username || data.userId;
+          setCurrentUser(uname);
+          setCurrentUserEmail(data.email || null);
+          if (Array.isArray(data.files)) {
+            setUserFiles(data.files);
+            if (data.files.length > 0) {
+              setActiveFileId(data.files[0].id);
+              setCurrentActiveCode(data.files[0].code);
+            }
+          }
+        }
+      })
+      .catch(() => {
+        // Offline or unauthenticated
+      });
+  }, []);
+
+  const getAuthenticatedHeaders = (includeJson = true): Record<string, string> => {
+    const headers: Record<string, string> = {
+      "X-Requested-With": "XMLHttpRequest",
+    };
+    if (includeJson) {
+      headers["Content-Type"] = "application/json";
     }
-  }, [currentUser]);
+    if (authToken) {
+      headers.Authorization = `Bearer ${authToken}`;
+    }
+    return headers;
+  };
 
   // Sync theme with DOM class
   useEffect(() => {
@@ -160,13 +184,18 @@ export default function App() {
 
   const handleUpdateProgress = (newProgress: UserProgress) => {
     setProgress(newProgress);
-    // Always persist to local cache so logged-out, guest, and offline users never lose where they left off
     saveUserProgress(newProgress);
   };
 
-  const handleLoginSuccess = (userId: string, files: UserCloudFile[]) => {
-    localStorage.setItem("milkypy_user_id", userId);
-    setCurrentUser(userId);
+  const handleLoginSuccess = (
+    username: string,
+    files: UserCloudFile[],
+    email?: string,
+    token?: string
+  ) => {
+    setCurrentUser(username);
+    setCurrentUserEmail(email || null);
+    setAuthToken(token || null);
     setUserFiles(files);
     if (files.length > 0) {
       setActiveFileId(files[0].id);
@@ -174,9 +203,17 @@ export default function App() {
     }
   };
 
-  const handleLogout = () => {
-    localStorage.removeItem("milkypy_user_id");
+  const handleLogout = async () => {
+    try {
+      await fetch(getApiUrl("/api/auth/logout"), {
+        method: "POST",
+        credentials: "include",
+        headers: getAuthenticatedHeaders(false),
+      });
+    } catch {}
     setCurrentUser(null);
+    setCurrentUserEmail(null);
+    setAuthToken(null);
     setUserFiles([]);
     setActiveFileId(null);
   };
@@ -191,7 +228,8 @@ export default function App() {
     try {
       const res = await fetch(getApiUrl("/api/user/files/save"), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        headers: getAuthenticatedHeaders(true),
         body: JSON.stringify({
           userId: currentUser,
           fileId: activeFileId,
@@ -213,11 +251,12 @@ export default function App() {
 
   const handleCreateCloudFile = async (fileName: string) => {
     if (!currentUser) return;
-    const initialCode = `# ${fileName}\n# Created by student ${currentUser}\n\n# Write your code here\n`;
+    const initialCode = `# ${fileName}\n# Author: ${currentUser}\n\n# Write your code here\n`;
     try {
       const res = await fetch(getApiUrl("/api/user/files/save"), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        headers: getAuthenticatedHeaders(true),
         body: JSON.stringify({
           userId: currentUser,
           name: fileName,
@@ -242,7 +281,8 @@ export default function App() {
     try {
       const res = await fetch(getApiUrl("/api/user/files/delete"), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        headers: getAuthenticatedHeaders(true),
         body: JSON.stringify({
           userId: currentUser,
           fileId,
@@ -323,7 +363,9 @@ export default function App() {
     import("@capacitor/app")
       .then(({ App: CapacitorApp }) => {
         CapacitorApp.addListener("backButton", ({ canGoBack }) => {
-          if (aiModalOpen) {
+          if (feedbackModalOpen) {
+            setFeedbackModalOpen(false);
+          } else if (aiModalOpen) {
             setAiModalOpen(false);
           } else if (authModalOpen) {
             setAuthModalOpen(false);
@@ -343,7 +385,7 @@ export default function App() {
     return () => {
       if (backListenerRemove) backListenerRemove();
     };
-  }, [aiModalOpen, authModalOpen, mode]);
+  }, [aiModalOpen, authModalOpen, feedbackModalOpen, mode]);
 
   return (
     <div className={`min-h-[100dvh] flex flex-col font-sans ${theme === "dark" ? "bg-slate-950 text-slate-100" : "bg-slate-50 text-slate-800"}`}>
@@ -358,8 +400,10 @@ export default function App() {
         pyodideStage={pyodideStage}
         onOpenAiAssist={() => handleOpenAiAssist(currentActiveCode)}
         currentUser={currentUser}
+        currentUserEmail={currentUserEmail}
         onOpenAuth={() => setAuthModalOpen(true)}
         onLogout={handleLogout}
+        onOpenFeedback={() => setFeedbackModalOpen(true)}
         onReloadPyodide={handleInitPyodide}
       />
 
@@ -467,11 +511,21 @@ export default function App() {
         )}
       </div>
 
-      {/* Student Auth Modal */}
-      <StudentAuthModal
+      {/* Account Auth Modal */}
+      <AuthModal
         isOpen={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
         onLoginSuccess={handleLoginSuccess}
+      />
+
+      {/* Feedback Modal (to configured working inbox) */}
+      <FeedbackModal
+        isOpen={feedbackModalOpen}
+        onClose={() => setFeedbackModalOpen(false)}
+        currentUser={currentUser}
+        currentUserEmail={currentUserEmail}
+        authToken={authToken}
+        currentMode={mode}
       />
 
       {/* Code Help Sidebar Panel */}

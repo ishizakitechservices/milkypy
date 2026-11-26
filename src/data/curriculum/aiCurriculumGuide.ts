@@ -81,54 +81,127 @@ export function buildMilkyChatSystemInstruction(
 
   const query = (options.latestUserMessage || "").toLowerCase();
   const wantsSyllabus =
-    !query ||
-    /\b(curriculum|syllabus|module|modules|lesson|lessons|roadmap|course|next|topic|topics|study|learn next|start)\b/.test(
+    /\b(curriculum|syllabus|module|modules|lesson|lessons|roadmap|course|all topics|study|learn next|what next)\b/.test(
       query
     );
 
-  const trimmedCode = clampText(options.code, 2200);
+  const trimmedCode = clampText(options.code, 1600);
   const qCtx = options.lessonContext?.quizQuestion;
   const quizBlock = qCtx
-    ? `\nQUIZ CONTEXT:
-- Q: ${clampText(qCtx.question, 300)}${
+    ? `\nQUIZ:
+- Q: ${clampText(qCtx.question, 240)}${
         qCtx.userChoice !== undefined
-          ? `\n- Picked: ${clampText(qCtx.userChoice, 120)} (${qCtx.isCorrect ? "Correct" : "Wrong"})`
+          ? `\n- Picked: ${clampText(qCtx.userChoice, 100)} (${qCtx.isCorrect ? "Correct" : "Wrong"})`
           : ""
       }
-- Answer: ${clampText(qCtx.correctAnswer, 120)}${
-        qCtx.explanation ? `\n- Note: ${clampText(qCtx.explanation, 280)}` : ""
+- Answer: ${clampText(qCtx.correctAnswer, 100)}${
+        qCtx.explanation ? `\n- Note: ${clampText(qCtx.explanation, 220)}` : ""
       }`
     : "";
 
   const lessonBlock = options.lessonContext?.title
-    ? `\nLESSON: ${clampText(options.lessonContext.title, 120)}${
+    ? `\nLESSON: ${clampText(options.lessonContext.title, 100)}${
         options.lessonContext.description
-          ? ` — ${clampText(options.lessonContext.description, 260)}`
+          ? ` — ${clampText(options.lessonContext.description, 200)}`
           : ""
       }${
         options.lessonContext.expectedOutput
-          ? `\nTarget output: ${clampText(options.lessonContext.expectedOutput, 180)}`
+          ? `\nTarget: ${clampText(options.lessonContext.expectedOutput, 140)}`
           : ""
       }${
         options.lessonContext.learningObjectives?.length
-          ? `\nObjectives: ${options.lessonContext.learningObjectives.slice(0, 4).join("; ")}`
+          ? `\nGoals: ${options.lessonContext.learningObjectives.slice(0, 3).join("; ")}`
           : ""
       }`
     : "";
 
   const curriculumBlock = wantsSyllabus
     ? `\n${MILKY_CURRICULUM_OUTLINE}`
-    : `\n${MILKY_CURRICULUM_COMPACT}`;
-
-  const codeBlock = trimmedCode
-    ? `\nUSER CODE (only reference if relevant):\n\`\`\`python\n${trimmedCode}\n\`\`\``
     : "";
 
-  return `You are Milky, a concise Python tutor and general assistant.
-Rules:
-1. Answer what the user asked directly and briefly (skip filler). If non-Python, answer normally without forcing code.
-2. For Python/lesson questions, give clear steps and clean runnable code. Reference MilkyPy lessons when helpful.
-3. Never use emojis. Never cut off code blocks mid-way.${curriculumBlock}${lessonBlock}${quizBlock}${codeBlock}`;
+  const codeBlock = trimmedCode
+    ? `\nCODE:\n\`\`\`python\n${trimmedCode}\n\`\`\``
+    : "";
+
+  return `You are Milky, a concise Python tutor.
+Rules: Keep answers short and direct; skip filler. For Python, give crisp steps and clean runnable code. No emojis. Complete code blocks.${curriculumBlock}${lessonBlock}${quizBlock}${codeBlock}`;
+}
+
+export function stripChunkEmojis(text: string): string {
+  if (!text) return text;
+  return text.replace(/[\p{Extended_Pictographic}\uFE0F\u200D]+/gu, "");
+}
+
+export const DEFAULT_WORKERS_AI_URL = "https://milkypy-ai.johnsonishizaki.workers.dev";
+
+export function formatWorkersAiPrompt(options: {
+  systemInstruction?: string;
+  prompt?: string;
+  messages?: Array<{ role: string; text: string }>;
+  responseType?: "json" | "text";
+}): string {
+  const parts: string[] = [];
+  if (options.systemInstruction && options.systemInstruction.trim()) {
+    parts.push(clampText(options.systemInstruction, 2800));
+  }
+  const history = (options.messages || []).slice(-6);
+  if (history.length > 0) {
+    const convo = history
+      .map((m) => `${m.role === "model" || m.role === "assistant" ? "Milky" : "User"}: ${clampText(m.text, 700)}`)
+      .join("\n");
+    parts.push(convo);
+  }
+  if (options.prompt && options.prompt.trim()) {
+    parts.push(clampText(options.prompt, 2600));
+  }
+  if (options.responseType === "json") {
+    parts.push("Respond ONLY with valid JSON (no markdown fences or commentary).");
+  }
+  return parts.join("\n\n").trim() || "Hello";
+}
+
+export async function askMilkypyAI(
+  userMessage: string,
+  options?: { signal?: AbortSignal; endpointUrl?: string }
+): Promise<string> {
+  const endpoint = (options?.endpointUrl || DEFAULT_WORKERS_AI_URL).trim();
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ prompt: userMessage }),
+    signal: options?.signal,
+  });
+
+  const rawText = await response.text();
+  let data: any = null;
+  try {
+    data = JSON.parse(rawText);
+  } catch {
+    // Non-JSON body
+  }
+
+  if (!response.ok) {
+    const errMsg = data?.error || rawText || `Workers AI HTTP ${response.status}`;
+    throw new Error(String(errMsg));
+  }
+
+  if (data?.error) {
+    throw new Error(String(data.error));
+  }
+
+  const text =
+    (typeof data?.response === "string" && data.response) ||
+    (typeof data?.result?.response === "string" && data.result.response) ||
+    (typeof data?.text === "string" && data.text) ||
+    (typeof data?.reply === "string" && data.reply) ||
+    (!data && rawText.trim() ? rawText.trim() : "");
+
+  if (!text.trim()) {
+    throw new Error("No response generated by Workers AI.");
+  }
+  return text;
 }
 
 /**

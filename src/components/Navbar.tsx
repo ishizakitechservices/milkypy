@@ -18,6 +18,7 @@ import {
   RotateCcw,
   Target,
   MessageSquare,
+  Mail,
 } from "lucide-react";
 import { PWAInstallButton } from "./PWAInstallButton";
 import { usePWAInstall } from "../hooks/usePWAInstall";
@@ -37,8 +38,10 @@ interface NavbarProps {
   pyodideStage?: string;
   onOpenAiAssist: () => void;
   currentUser: string | null;
+  currentUserEmail?: string | null;
   onOpenAuth: () => void;
   onLogout: () => void;
+  onOpenFeedback?: () => void;
   onReloadPyodide?: (simulateCrash?: boolean) => void;
 }
 
@@ -52,8 +55,10 @@ export const Navbar: React.FC<NavbarProps> = ({
   pyodideStage,
   onOpenAiAssist,
   currentUser,
+  currentUserEmail,
   onOpenAuth,
   onLogout,
+  onOpenFeedback,
   onReloadPyodide,
 }) => {
   const { isInstalled } = usePWAInstall();
@@ -223,16 +228,19 @@ export const Navbar: React.FC<NavbarProps> = ({
 
           {/* Right Side: Primary Mobile/Desktop Actions */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {/* Student Auth Badge / Login Trigger (Visible on sm+ and inside mobile drawer) */}
+            {/* Account Badge / Sign In Trigger (Visible on sm+ and inside mobile drawer) */}
             <div className="hidden sm:flex items-center">
               {currentUser ? (
-                <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-blue-50/80 dark:bg-[#252933] border border-blue-200/80 dark:border-white/10 text-xs font-mono font-bold text-blue-700 dark:text-[#8BBEFF] shrink-0">
+                <div
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-blue-50/80 dark:bg-[#252933] border border-blue-200/80 dark:border-white/10 text-xs font-mono font-bold text-blue-700 dark:text-[#8BBEFF] shrink-0"
+                  title={currentUserEmail ? `${currentUser} (${currentUserEmail})` : currentUser}
+                >
                   <User className="w-3.5 h-3.5 text-blue-600 dark:text-[#8BBEFF] shrink-0" />
-                  <span className="truncate">{currentUser}</span>
+                  <span className="truncate max-w-[120px]">{currentUser}</span>
                   <button
                     onClick={onLogout}
                     className="ml-0.5 p-0.5 text-slate-400 hover:text-rose-500 transition-colors cursor-pointer shrink-0"
-                    title="Log Out Student"
+                    title="Sign Out"
                   >
                     <LogOut className="w-3 h-3" />
                   </button>
@@ -241,13 +249,27 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <button
                   onClick={onOpenAuth}
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-[#252933] hover:bg-slate-200 dark:hover:bg-[#353A46] border border-slate-200 dark:border-white/10 text-xs font-bold text-slate-700 dark:text-[#F3F4F6] transition-all cursor-pointer shrink-0 touch-target"
-                  title="Student Login / Cloud Sync"
+                  title="Sign In or Sign Up for Cloud Sync"
                 >
                   <User className="w-3.5 h-3.5 text-blue-600 dark:text-[#8BBEFF] shrink-0" />
-                  <span>Login</span>
+                  <span>Sign In</span>
                 </button>
               )}
             </div>
+
+            {/* Feedback Trigger (Desktop) */}
+            {onOpenFeedback && (
+              <button
+                id="btn-open-feedback"
+                type="button"
+                onClick={onOpenFeedback}
+                className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-slate-600 hover:text-slate-900 dark:text-[#BFC4CE] dark:hover:text-[#F3F4F6] bg-slate-100 hover:bg-slate-200 dark:bg-[#252933] dark:hover:bg-[#353A46] border border-slate-200 dark:border-white/10 text-xs font-bold transition-colors cursor-pointer shrink-0 touch-target"
+                title="Send feedback to ishizakitechservices@gmail.com"
+              >
+                <Mail className="w-3.5 h-3.5 text-blue-600 dark:text-[#8BBEFF] shrink-0" />
+                <span className="hidden lg:inline">Feedback</span>
+              </button>
+            )}
 
             {/* Code Help Trigger */}
             <button
@@ -467,21 +489,21 @@ export const Navbar: React.FC<NavbarProps> = ({
                 </button>
               </div>
 
-              {/* Student Auth Section */}
+              {/* Account Auth Section */}
               <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700/80">
                 {currentUser ? (
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <div className="w-7 h-7 rounded-full bg-blue-100 dark:bg-blue-900/60 flex items-center justify-center text-blue-600 dark:text-blue-400 font-mono font-bold text-xs">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <div className="w-7 h-7 rounded-full bg-blue-100 dark:bg-blue-900/60 flex items-center justify-center text-blue-600 dark:text-blue-400 font-mono font-bold text-xs shrink-0">
                           {currentUser.substring(0, 2).toUpperCase()}
                         </div>
-                        <div>
-                          <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
-                            Student ID: {currentUser}
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                            @{currentUser}
                           </div>
-                          <div className="text-[10px] text-emerald-600 dark:text-emerald-400">
-                            Cloud Sync Active
+                          <div className="text-[10px] text-emerald-600 dark:text-emerald-400 truncate">
+                            {currentUserEmail || "Cloud Sync Active"}
                           </div>
                         </div>
                       </div>
@@ -495,13 +517,13 @@ export const Navbar: React.FC<NavbarProps> = ({
                       className="w-full min-h-[40px] flex items-center justify-center gap-1.5 py-1.5 text-xs font-bold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 rounded-lg border border-rose-200 dark:border-rose-900/40 cursor-pointer"
                     >
                       <LogOut className="w-3.5 h-3.5" />
-                      <span>Log Out</span>
+                      <span>Sign Out</span>
                     </button>
                   </div>
                 ) : (
                   <div className="space-y-2">
                     <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                      Sign in with your student ID to save your Python files across devices.
+                      Sign in with your username or email to save Python files across devices.
                     </p>
                     <button
                       type="button"
@@ -512,7 +534,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                       className="w-full min-h-[42px] flex items-center justify-center gap-1.5 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-xs cursor-pointer"
                     >
                       <User className="w-3.5 h-3.5" />
-                      <span>Student Login</span>
+                      <span>Sign In / Sign Up</span>
                     </button>
                   </div>
                 )}
@@ -611,6 +633,24 @@ export const Navbar: React.FC<NavbarProps> = ({
                   </div>
                   <ChevronRight className="w-4 h-4 opacity-70" />
                 </button>
+
+                {/* Send Feedback Trigger */}
+                {onOpenFeedback && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onOpenFeedback();
+                    }}
+                    className="w-full min-h-[44px] flex items-center justify-between p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-700/60 font-semibold text-xs cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <Mail className="w-4 h-4 text-blue-600 dark:text-[#8BBEFF]" />
+                      <span>Send Feedback</span>
+                    </div>
+                    <ChevronRight className="w-4 h-4 opacity-70" />
+                  </button>
+                )}
               </div>
 
               {/* Offline & Python Status Summary */}
