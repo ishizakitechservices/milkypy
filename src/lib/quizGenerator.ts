@@ -3,6 +3,9 @@ import { UserProgress } from "../types";
 import {
   LessonMasteryRecord,
   QuizScope,
+  SprintTopicSource,
+  QuizQuestionTypeFilter,
+  QuizDifficultyPref,
   loadRecentQuizQuestions,
   appendRecentQuizQuestions,
 } from "./quizStorage";
@@ -142,7 +145,7 @@ interface SelectionContext {
   typeCounts: Map<string, number>;
   topicWeights: Map<string, number>;
   masteryMap: Record<string, LessonMasteryRecord>;
-  difficultyPref: "adaptive" | "beginner" | "intermediate" | "mixed";
+  difficultyPref: QuizDifficultyPref;
   multiTopic: boolean;
   prevQuestion: DynamicQuizQuestion | null;
 }
@@ -202,6 +205,13 @@ function scoreCandidateWeight(
         : q.difficulty === "advanced"
         ? 1.2
         : 0.4;
+  } else if (ctx.difficultyPref === "advanced") {
+    difficultyFactor =
+      q.difficulty === "advanced"
+        ? 2.6
+        : q.difficulty === "intermediate"
+        ? 1.4
+        : 0.25;
   } else if (ctx.difficultyPref === "adaptive") {
     const rec = ctx.masteryMap[q.lessonId];
     const acc = rec && rec.attempts > 0 ? rec.correct / rec.attempts : null;
@@ -275,12 +285,14 @@ export function buildAdaptiveQuizDeck(params: {
   modules: CurriculumModule[];
   masteryMap: Record<string, LessonMasteryRecord>;
   scope: QuizScope;
+  sprintTopicSource?: SprintTopicSource;
   selectedModuleId?: string;
   selectedLessonId?: string;
   customLessonIds?: string[];
+  questionTypes?: QuizQuestionTypeFilter[];
   recentQuestionSignatures?: string[];
   count: number;
-  difficulty: "adaptive" | "beginner" | "intermediate" | "mixed";
+  difficulty: QuizDifficultyPref;
   markAsSeen?: boolean;
 }): AdaptiveDeckPlan {
   const {
@@ -288,9 +300,11 @@ export function buildAdaptiveQuizDeck(params: {
     modules,
     masteryMap,
     scope,
+    sprintTopicSource = "unlocked",
     selectedModuleId,
     selectedLessonId,
     customLessonIds,
+    questionTypes,
     recentQuestionSignatures,
     count,
     difficulty,
@@ -399,16 +413,74 @@ export function buildAdaptiveQuizDeck(params: {
       for (const c of candidates) topicWeights.set(c.lesson.id, 1.0);
     }
   } else if (scope === "timed-blitz") {
-    const unlocked = flat.filter(
-      (item) => completedSet.has(item.lesson.id) || item.lesson.id === activeId
-    );
-    candidates = unlocked.length >= 3 ? unlocked : flat.slice(0, 6);
-    scopeLabel = "90s Sprint";
-    selectionReason =
-      completedSet.size > 0
-        ? `Quick sprint from your ${completedSet.size} completed lessons and current topic.`
-        : "Quick Python sprint starting with basics, variables, and logic.";
-    for (const c of candidates) topicWeights.set(c.lesson.id, 1.0);
+    if (sprintTopicSource === "all") {
+      candidates = flat;
+      scopeLabel = "Sprint: All Topics";
+      selectionReason = `Fast-paced sprint drawing from all ${flat.length} curriculum lessons.`;
+      for (const c of candidates) topicWeights.set(c.lesson.id, 1.0);
+    } else if (sprintTopicSource === "module") {
+      const targetMod =
+        modules.find((m) => m.id === selectedModuleId) || modules[0];
+      candidates = flat.filter((item) => item.module.id === targetMod.id);
+      scopeLabel = `Sprint: ${targetMod.title}`;
+      selectionReason = `Rapid sprint across all ${candidates.length} lessons in ${targetMod.title}.`;
+      for (const c of candidates) topicWeights.set(c.lesson.id, 1.0);
+    } else if (sprintTopicSource === "custom-topics") {
+      const customSet = new Set(customLessonIds || []);
+      candidates = flat.filter((item) => customSet.has(item.lesson.id));
+      if (candidates.length === 0) {
+        return {
+          questions: [],
+          scopeLabel: "Custom Sprint",
+          selectionReason: "Pick 1 or more topics for your custom Sprint.",
+          targetLessonIds: [],
+          selectedSignatures: [],
+        };
+      }
+      scopeLabel = `Custom Sprint (${candidates.length})`;
+      selectionReason = `Sprint across your ${candidates.length} chosen topic${
+        candidates.length === 1 ? "" : "s"
+      }.`;
+      for (const c of candidates) topicWeights.set(c.lesson.id, 1.0);
+    } else if (sprintTopicSource === "weak-spots") {
+      const weakRanked = flat
+        .map((item) => {
+          const rec = masteryMap[item.lesson.id];
+          const acc = rec && rec.attempts > 0 ? rec.correct / rec.attempts : null;
+          return { item, acc };
+        })
+        .filter((x) => x.acc !== null && x.acc < 0.8)
+        .sort((a, b) => (a.acc ?? 1) - (b.acc ?? 0));
+      if (weakRanked.length > 0) {
+        candidates = weakRanked.map((w) => w.item);
+        scopeLabel = "Sprint: Weak Spots";
+        selectionReason = `Fast sprint drilling your ${candidates.length} lowest-scoring topic${
+          candidates.length === 1 ? "" : "s"
+        }.`;
+        for (const w of weakRanked) {
+          topicWeights.set(w.item.lesson.id, 2.2 - (w.acc ?? 0));
+        }
+      } else {
+        const unlocked = flat.filter(
+          (item) => completedSet.has(item.lesson.id) || item.lesson.id === activeId
+        );
+        candidates = unlocked.length >= 3 ? unlocked : flat.slice(0, 6);
+        scopeLabel = "Sprint: Review";
+        selectionReason = "No weak topics recorded yet — sprinting across your active lessons.";
+        for (const c of candidates) topicWeights.set(c.lesson.id, 1.0);
+      }
+    } else {
+      const unlocked = flat.filter(
+        (item) => completedSet.has(item.lesson.id) || item.lesson.id === activeId
+      );
+      candidates = unlocked.length >= 3 ? unlocked : flat.slice(0, 6);
+      scopeLabel = "Sprint";
+      selectionReason =
+        completedSet.size > 0
+          ? `Rapid sprint from your ${completedSet.size} completed lessons and current topic.`
+          : "Rapid Python sprint starting with basics, variables, and logic.";
+      for (const c of candidates) topicWeights.set(c.lesson.id, 1.0);
+    }
   } else {
     const unlocked = flat.filter(
       (item) => completedSet.has(item.lesson.id) || item.lesson.id === activeId
@@ -472,13 +544,15 @@ export function buildAdaptiveQuizDeck(params: {
   }
 
   // Assemble combined question pool across all candidate lessons
-  const combinedPool: DynamicQuizQuestion[] = [];
+  const rawPool: DynamicQuizQuestion[] = [];
   const seenLessonIds = new Set<string>();
   const prefDiff =
     difficulty === "beginner"
       ? "beginner"
       : difficulty === "intermediate"
       ? "intermediate"
+      : difficulty === "advanced"
+      ? "advanced"
       : undefined;
 
   for (const c of candidates) {
@@ -493,7 +567,16 @@ export function buildAdaptiveQuizDeck(params: {
       prefDiff
     );
     const currMcqs = extractCurriculumMcqs(c.lesson, c.module);
-    combinedPool.push(...currMcqs, ...procedural);
+    rawPool.push(...currMcqs, ...procedural);
+  }
+
+  let combinedPool = rawPool;
+  if (questionTypes && questionTypes.length > 0) {
+    const allowed = new Set(questionTypes);
+    const filteredByType = rawPool.filter((q) => allowed.has(q.type));
+    if (filteredByType.length > 0) {
+      combinedPool = filteredByType;
+    }
   }
 
   // Build recent history lookup (oldest -> most recent, merging quiz state array + stored array)

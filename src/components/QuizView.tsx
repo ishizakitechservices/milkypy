@@ -26,6 +26,9 @@ import {
   X,
   Check,
   SlidersHorizontal,
+  Pause,
+  BookmarkPlus,
+  Zap,
 } from "lucide-react";
 import { UserProgress } from "../types";
 import { getCurriculumModules, getAllLessons } from "../data/curriculum";
@@ -37,6 +40,10 @@ import {
 } from "../lib/quizGenerator";
 import {
   QuizScope,
+  SprintTopicSource,
+  QuizQuestionTypeFilter,
+  QuizDifficultyPref,
+  SavedQuizPreset,
   LessonMasteryRecord,
   QuizSessionRecord,
   QuizQuestionAttempt,
@@ -49,6 +56,9 @@ import {
   computeOverallQuizStats,
   loadRecentQuizQuestions,
   appendRecentQuizQuestions,
+  loadSavedQuizPresets,
+  saveCustomQuizPreset,
+  deleteCustomQuizPreset,
 } from "../lib/quizStorage";
 import { CopyCodeButton } from "./CopyCodeButton";
 import { QuizFeedbackActionsBar } from "./QuizFeedbackActionsBar";
@@ -71,12 +81,143 @@ type QuizStage = "setup" | "active" | "summary";
 type TopicFilter = "all" | "weak" | "completed" | "untried";
 type HistoryFilter = "all" | QuizScope;
 
+interface BuiltInQuizPreset {
+  id: string;
+  name: string;
+  subtitle: string;
+  scope: QuizScope;
+  sprintTopicSource?: SprintTopicSource;
+  questionCount: number;
+  timerSeconds: number | null;
+  difficulty: QuizDifficultyPref;
+  questionTypes: QuizQuestionTypeFilter[];
+  autoAdvance: boolean;
+  allowHints: boolean;
+}
+
+const BUILT_IN_PRESETS: BuiltInQuizPreset[] = [
+  {
+    id: "preset-bullet-60",
+    name: "60s Bullet Sprint",
+    subtitle: "10 Qs · 60s · Auto-next",
+    scope: "timed-blitz",
+    sprintTopicSource: "unlocked",
+    questionCount: 10,
+    timerSeconds: 60,
+    difficulty: "mixed",
+    questionTypes: [],
+    autoAdvance: true,
+    allowHints: false,
+  },
+  {
+    id: "preset-classic-90",
+    name: "90s Classic Sprint",
+    subtitle: "12 Qs · 90s · Auto",
+    scope: "timed-blitz",
+    sprintTopicSource: "unlocked",
+    questionCount: 12,
+    timerSeconds: 90,
+    difficulty: "adaptive",
+    questionTypes: [],
+    autoAdvance: false,
+    allowHints: true,
+  },
+  {
+    id: "preset-deep-180",
+    name: "3m Deep Sprint",
+    subtitle: "20 Qs · 3m · Mixed",
+    scope: "timed-blitz",
+    sprintTopicSource: "all",
+    questionCount: 20,
+    timerSeconds: 180,
+    difficulty: "mixed",
+    questionTypes: [],
+    autoAdvance: false,
+    allowHints: true,
+  },
+  {
+    id: "preset-untimed-sprint",
+    name: "Untimed Sprint",
+    subtitle: "25 Qs · No timer · All topics",
+    scope: "timed-blitz",
+    sprintTopicSource: "all",
+    questionCount: 25,
+    timerSeconds: null,
+    difficulty: "mixed",
+    questionTypes: [],
+    autoAdvance: false,
+    allowHints: true,
+  },
+  {
+    id: "preset-warmup-5",
+    name: "5-Q Warmup",
+    subtitle: "5 Qs · No timer · Adaptive",
+    scope: "adaptive",
+    questionCount: 5,
+    timerSeconds: null,
+    difficulty: "adaptive",
+    questionTypes: [],
+    autoAdvance: false,
+    allowHints: true,
+  },
+  {
+    id: "preset-weakness-drill",
+    name: "Weakness Drill",
+    subtitle: "10 Qs · Weak spots · No timer",
+    scope: "weak-spots",
+    questionCount: 10,
+    timerSeconds: null,
+    difficulty: "adaptive",
+    questionTypes: [],
+    autoAdvance: false,
+    allowHints: true,
+  },
+  {
+    id: "preset-bug-hunter",
+    name: "Bug Hunter",
+    subtitle: "10 Qs · Find the Bug only",
+    scope: "adaptive",
+    questionCount: 10,
+    timerSeconds: null,
+    difficulty: "intermediate",
+    questionTypes: ["find-bug"],
+    autoAdvance: false,
+    allowHints: true,
+  },
+  {
+    id: "preset-exam-5m",
+    name: "5m Timed Exam",
+    subtitle: "25 Qs · 5m · Hints off",
+    scope: "timed-blitz",
+    sprintTopicSource: "all",
+    questionCount: 25,
+    timerSeconds: 300,
+    difficulty: "mixed",
+    questionTypes: [],
+    autoAdvance: false,
+    allowHints: false,
+  },
+];
+
 const OPTION_LETTERS = ["A", "B", "C", "D"];
 
 function formatDuration(sec: number): string {
   const mins = Math.floor(sec / 60);
   const rem = sec % 60;
   return mins > 0 ? `${mins}m ${rem}s` : `${rem}s`;
+}
+
+function formatCountdown(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const mins = Math.floor(safe / 60);
+  const rem = safe % 60;
+  return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
+function formatTimerShort(sec: number | null): string {
+  if (sec === null || sec <= 0) return "No timer";
+  if (sec % 60 === 0 && sec >= 60) return `${sec / 60}m`;
+  return `${sec}s`;
 }
 
 export const QuizView: React.FC<QuizViewProps> = ({
@@ -124,9 +265,18 @@ export const QuizView: React.FC<QuizViewProps> = ({
     return found?.module.id || modules[0]?.id || "module-01-python-basics";
   });
   const [questionCount, setQuestionCount] = useState<number>(8);
-  const [difficultyPref, setDifficultyPref] = useState<
-    "adaptive" | "beginner" | "intermediate" | "mixed"
-  >("adaptive");
+  const [timerSeconds, setTimerSeconds] = useState<number | null>(() =>
+    savedSession?.scope === "timed-blitz"
+      ? typeof savedSession?.activeTimerLimitSec === "number"
+        ? savedSession.activeTimerLimitSec
+        : 90
+      : null
+  );
+  const [sprintTopicSource, setSprintTopicSource] = useState<SprintTopicSource>("unlocked");
+  const [questionTypes, setQuestionTypes] = useState<QuizQuestionTypeFilter[]>([]);
+  const [autoAdvance, setAutoAdvance] = useState<boolean>(false);
+  const [allowHints, setAllowHints] = useState<boolean>(true);
+  const [difficultyPref, setDifficultyPref] = useState<QuizDifficultyPref>("adaptive");
   const [customLessonIds, setCustomLessonIds] = useState<string[]>(() => {
     const validIds = new Set(allLessons.map((l) => l.lesson.id));
     if (Array.isArray(savedSession?.customLessonIds)) {
@@ -153,6 +303,14 @@ export const QuizView: React.FC<QuizViewProps> = ({
     return fallback ? [fallback] : [];
   });
   const [customTopicSearch, setCustomTopicSearch] = useState<string>("");
+
+  // Presets State
+  const [savedPresets, setSavedPresets] = useState<SavedQuizPreset[]>(() =>
+    loadSavedQuizPresets()
+  );
+  const [showSavePresetForm, setShowSavePresetForm] = useState<boolean>(false);
+  const [presetNameInput, setPresetNameInput] = useState<string>("");
+  const [presetFeedbackNote, setPresetFeedbackNote] = useState<string | null>(null);
 
   // Persistent Mastery, History & Recent Question Tracking Array
   const [masteryMap, setMasteryMap] = useState<Record<string, LessonMasteryRecord>>(
@@ -193,8 +351,24 @@ export const QuizView: React.FC<QuizViewProps> = ({
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(
     () => savedSession?.elapsedSeconds || 0
   );
+  const [activeTimerLimitSec, setActiveTimerLimitSec] = useState<number | null>(() => {
+    if (typeof savedSession?.activeTimerLimitSec === "number") {
+      return savedSession.activeTimerLimitSec;
+    }
+    if (savedSession?.activeTimerLimitSec === null) {
+      return null;
+    }
+    return savedSession?.scope === "timed-blitz" ? 90 : null;
+  });
   const [blitzRemaining, setBlitzRemaining] = useState<number>(
     () => (typeof savedSession?.blitzRemaining === "number" ? savedSession.blitzRemaining : 90)
+  );
+  const [isTimerPaused, setIsTimerPaused] = useState<boolean>(false);
+  const [activeAutoAdvance, setActiveAutoAdvance] = useState<boolean>(
+    () => Boolean(savedSession?.activeAutoAdvance)
+  );
+  const [activeAllowHints, setActiveAllowHints] = useState<boolean>(
+    () => (typeof savedSession?.activeAllowHints === "boolean" ? savedSession.activeAllowHints : true)
   );
 
   // AI Question synthesis state
@@ -257,7 +431,10 @@ export const QuizView: React.FC<QuizViewProps> = ({
             bestStreak,
             sessionXp,
             elapsedSeconds,
+            activeTimerLimitSec,
             blitzRemaining,
+            activeAutoAdvance,
+            activeAllowHints,
             reviewFilter,
           })
         );
@@ -282,7 +459,10 @@ export const QuizView: React.FC<QuizViewProps> = ({
     bestStreak,
     sessionXp,
     elapsedSeconds,
+    activeTimerLimitSec,
     blitzRemaining,
+    activeAutoAdvance,
+    activeAllowHints,
     reviewFilter,
   ]);
 
@@ -357,11 +537,13 @@ export const QuizView: React.FC<QuizViewProps> = ({
       modules,
       masteryMap,
       scope,
+      sprintTopicSource,
       selectedModuleId,
       selectedLessonId,
       customLessonIds,
+      questionTypes,
       recentQuestionSignatures: recentQuestionIds,
-      count: scope === "timed-blitz" ? 12 : questionCount,
+      count: questionCount,
       difficulty: difficultyPref,
       markAsSeen: false,
     });
@@ -370,9 +552,11 @@ export const QuizView: React.FC<QuizViewProps> = ({
     modules,
     masteryMap,
     scope,
+    sprintTopicSource,
     selectedModuleId,
     selectedLessonId,
     customLessonIds,
+    questionTypes,
     recentQuestionIds,
     questionCount,
     difficultyPref,
@@ -435,29 +619,57 @@ export const QuizView: React.FC<QuizViewProps> = ({
     [onUpdateProgress]
   );
 
-  // Start a quiz session with optional override scope/lesson/module/customLessonIds
+  // Start a quiz session with optional override scope/lesson/module/customLessonIds/timer/preset
   const startQuiz = useCallback(
     (overrides?: {
       scope?: QuizScope;
+      sprintTopicSource?: SprintTopicSource;
       lessonId?: string;
       moduleId?: string;
       customLessonIds?: string[];
       count?: number;
+      timerSeconds?: number | null;
+      difficulty?: QuizDifficultyPref;
+      questionTypes?: QuizQuestionTypeFilter[];
+      autoAdvance?: boolean;
+      allowHints?: boolean;
     }) => {
       const targetScope = overrides?.scope ?? scope;
+      const targetSprintSource = overrides?.sprintTopicSource ?? sprintTopicSource;
       const targetLesson = overrides?.lessonId ?? selectedLessonId;
       const targetModule = overrides?.moduleId ?? selectedModuleId;
       const targetCustomLessons = overrides?.customLessonIds ?? customLessonIds;
-      const targetCount =
-        overrides?.count ?? (targetScope === "timed-blitz" ? 12 : questionCount);
+      const targetCount = overrides?.count ?? questionCount;
+      const targetDifficulty = overrides?.difficulty ?? difficultyPref;
+      const targetTypes = overrides?.questionTypes ?? questionTypes;
+      const targetAutoAdvance = overrides?.autoAdvance ?? autoAdvance;
+      const targetAllowHints = overrides?.allowHints ?? allowHints;
+      const targetTimerSec =
+        overrides?.timerSeconds !== undefined
+          ? overrides.timerSeconds
+          : overrides?.scope === "timed-blitz" && timerSeconds === null
+          ? 90
+          : overrides?.scope && overrides.scope !== "timed-blitz" && overrides.timerSeconds === undefined
+          ? null
+          : timerSeconds;
 
       if (overrides?.scope) setScope(overrides.scope);
+      if (overrides?.sprintTopicSource) setSprintTopicSource(overrides.sprintTopicSource);
       if (overrides?.lessonId) setSelectedLessonId(overrides.lessonId);
       if (overrides?.moduleId) setSelectedModuleId(overrides.moduleId);
       if (overrides?.customLessonIds) setCustomLessonIds(overrides.customLessonIds);
+      if (overrides?.count !== undefined) setQuestionCount(overrides.count);
+      if (overrides?.timerSeconds !== undefined) setTimerSeconds(overrides.timerSeconds);
+      if (overrides?.difficulty) setDifficultyPref(overrides.difficulty);
+      if (overrides?.questionTypes) setQuestionTypes(overrides.questionTypes);
+      if (overrides?.autoAdvance !== undefined) setAutoAdvance(overrides.autoAdvance);
+      if (overrides?.allowHints !== undefined) setAllowHints(overrides.allowHints);
 
-      if (targetScope === "custom-topics" && targetCustomLessons.length === 0) {
-        setScope("custom-topics");
+      const needsCustomTopics =
+        targetScope === "custom-topics" ||
+        (targetScope === "timed-blitz" && targetSprintSource === "custom-topics");
+      if (needsCustomTopics && targetCustomLessons.length === 0) {
+        setScope(targetScope);
         setActiveTab("quiz");
         setWizardStep(2);
         setStage("setup");
@@ -469,12 +681,14 @@ export const QuizView: React.FC<QuizViewProps> = ({
         modules,
         masteryMap,
         scope: targetScope,
+        sprintTopicSource: targetSprintSource,
         selectedModuleId: targetModule,
         selectedLessonId: targetLesson,
         customLessonIds: targetCustomLessons,
+        questionTypes: targetTypes,
         recentQuestionSignatures: recentQuestionIds,
         count: targetCount,
-        difficulty: difficultyPref,
+        difficulty: targetDifficulty,
         markAsSeen: true,
       });
 
@@ -503,18 +717,27 @@ export const QuizView: React.FC<QuizViewProps> = ({
       setBestStreak(0);
       setSessionXp(0);
       setElapsedSeconds(0);
-      setBlitzRemaining(90);
+      setActiveTimerLimitSec(targetTimerSec);
+      setBlitzRemaining(targetTimerSec ?? 0);
+      setIsTimerPaused(false);
+      setActiveAutoAdvance(targetAutoAdvance);
+      setActiveAllowHints(targetAllowHints);
       setAiStatusNote(null);
       setActiveTab("quiz");
       setStage("active");
     },
     [
       scope,
+      sprintTopicSource,
       selectedLessonId,
       selectedModuleId,
       customLessonIds,
+      questionTypes,
       recentQuestionIds,
       questionCount,
+      timerSeconds,
+      autoAdvance,
+      allowHints,
       progress,
       modules,
       masteryMap,
@@ -529,14 +752,15 @@ export const QuizView: React.FC<QuizViewProps> = ({
         scope: "current-lesson",
         lessonId: requestedLessonId,
         count: 5,
+        timerSeconds: null,
       });
       onClearRequestedLesson?.();
     }
   }, [requestedLessonId, startQuiz, onClearRequestedLesson]);
 
-  // Active quiz timer (elapsed + countdown in timed-blitz mode)
+  // Active quiz timer (elapsed stopwatch + countdown whenever activeTimerLimitSec is configured)
   useEffect(() => {
-    if (stage !== "active") {
+    if (stage !== "active" || isTimerPaused) {
       if (timerRef.current) {
         window.clearInterval(timerRef.current);
         timerRef.current = null;
@@ -546,7 +770,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
 
     timerRef.current = window.setInterval(() => {
       setElapsedSeconds((prev) => prev + 1);
-      if (scope === "timed-blitz") {
+      if (activeTimerLimitSec !== null) {
         setBlitzRemaining((prev) => Math.max(0, prev - 1));
       }
     }, 1000);
@@ -557,11 +781,16 @@ export const QuizView: React.FC<QuizViewProps> = ({
         timerRef.current = null;
       }
     };
-  }, [stage, scope]);
+  }, [stage, isTimerPaused, activeTimerLimitSec]);
 
-  // Auto-finish timed blitz when timer reaches 0
+  // Auto-finish timed session when countdown reaches 0
   useEffect(() => {
-    if (stage === "active" && scope === "timed-blitz" && blitzRemaining === 0) {
+    if (
+      stage === "active" &&
+      activeTimerLimitSec !== null &&
+      activeTimerLimitSec > 0 &&
+      blitzRemaining === 0
+    ) {
       finishQuizSession(
         attempts,
         sessionXp,
@@ -573,12 +802,13 @@ export const QuizView: React.FC<QuizViewProps> = ({
     }
   }, [
     stage,
-    scope,
+    activeTimerLimitSec,
     blitzRemaining,
     attempts,
     sessionXp,
     bestStreak,
     elapsedSeconds,
+    scope,
     scopeLabel,
     finishQuizSession,
   ]);
@@ -686,6 +916,30 @@ export const QuizView: React.FC<QuizViewProps> = ({
     scopeLabel,
   ]);
 
+  // Optional Auto-Advance right after answering (great for fast sprints)
+  useEffect(() => {
+    if (
+      stage !== "active" ||
+      !activeAutoAdvance ||
+      selectedOption === null ||
+      reviewingIdx !== null ||
+      isTimerPaused
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      handleNextQuestion();
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [
+    stage,
+    activeAutoAdvance,
+    selectedOption,
+    reviewingIdx,
+    isTimerPaused,
+    handleNextQuestion,
+  ]);
+
   // Keyboard shortcuts during active quiz (1-4 / A-D to answer, H for hint, Enter / Right Arrow to advance)
   useEffect(() => {
     if (stage !== "active" || activeTab !== "quiz" || reviewingIdx !== null) return;
@@ -724,7 +978,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
           }
           return;
         }
-        if (e.key === "h" || e.key === "H") {
+        if ((e.key === "h" || e.key === "H") && activeAllowHints) {
           e.preventDefault();
           setShowHint((prev) => !prev);
         }
@@ -744,6 +998,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
     reviewingIdx,
     selectedOption,
     currentQuestion,
+    activeAllowHints,
     handleSelectAnswer,
     handleNextQuestion,
   ]);
@@ -755,7 +1010,9 @@ export const QuizView: React.FC<QuizViewProps> = ({
 
     try {
       const customTargetId =
-        scope === "custom-topics" && customLessonIds.length > 0
+        (scope === "custom-topics" ||
+          (scope === "timed-blitz" && sprintTopicSource === "custom-topics")) &&
+        customLessonIds.length > 0
           ? customLessonIds[Math.floor(Math.random() * customLessonIds.length)]
           : null;
       const targetLessonItem =
@@ -776,7 +1033,11 @@ export const QuizView: React.FC<QuizViewProps> = ({
         targetLessonItem?.lesson.id || "custom",
         topicTitle,
         topicConcept,
-        difficultyPref === "beginner" ? "beginner" : "intermediate",
+        difficultyPref === "beginner"
+          ? "beginner"
+          : difficultyPref === "advanced"
+          ? "advanced"
+          : "intermediate",
         targetLessonItem
           ? { id: targetLessonItem.module.id, title: targetLessonItem.module.title }
           : undefined,
@@ -807,6 +1068,11 @@ export const QuizView: React.FC<QuizViewProps> = ({
         setBestStreak(0);
         setSessionXp(0);
         setElapsedSeconds(0);
+        setActiveTimerLimitSec(null);
+        setBlitzRemaining(0);
+        setIsTimerPaused(false);
+        setActiveAutoAdvance(false);
+        setActiveAllowHints(allowHints);
         setStage("active");
       }
     } finally {
@@ -980,13 +1246,115 @@ export const QuizView: React.FC<QuizViewProps> = ({
         },
         {
           id: "timed-blitz" as QuizScope,
-          title: "90s Sprint",
-          desc: "Rapid-fire round against a 90 second clock",
+          title: "Sprint Mode",
+          desc: "Timed or untimed rapid-fire practice with custom pacing",
           icon: Clock,
         },
       ] as const,
     [overallStats.weakLessonIds.length]
   );
+
+  const handleSelectModeScope = useCallback(
+    (nextScope: QuizScope) => {
+      setScope(nextScope);
+      if (nextScope === "timed-blitz" && timerSeconds === null) {
+        setTimerSeconds(90);
+        if (questionCount < 10) setQuestionCount(12);
+      } else if (nextScope !== "timed-blitz" && scope === "timed-blitz" && timerSeconds === 90) {
+        setTimerSeconds(null);
+      }
+    },
+    [scope, timerSeconds, questionCount]
+  );
+
+  const applyPreset = useCallback(
+    (preset: BuiltInQuizPreset | SavedQuizPreset, launchImmediately: boolean) => {
+      setScope(preset.scope);
+      if (preset.sprintTopicSource) setSprintTopicSource(preset.sprintTopicSource);
+      if ("selectedModuleId" in preset && preset.selectedModuleId) {
+        setSelectedModuleId(preset.selectedModuleId);
+      }
+      if ("selectedLessonId" in preset && preset.selectedLessonId) {
+        setSelectedLessonId(preset.selectedLessonId);
+      }
+      if ("customLessonIds" in preset && Array.isArray(preset.customLessonIds)) {
+        setCustomLessonIds(preset.customLessonIds);
+      }
+      setQuestionCount(preset.questionCount);
+      setTimerSeconds(preset.timerSeconds);
+      setDifficultyPref(preset.difficulty);
+      setQuestionTypes(preset.questionTypes || []);
+      setAutoAdvance(preset.autoAdvance);
+      setAllowHints(preset.allowHints);
+      setPresetFeedbackNote(`Loaded "${preset.name}"`);
+
+      if (launchImmediately) {
+        startQuiz({
+          scope: preset.scope,
+          sprintTopicSource: preset.sprintTopicSource,
+          moduleId: "selectedModuleId" in preset ? preset.selectedModuleId : undefined,
+          lessonId: "selectedLessonId" in preset ? preset.selectedLessonId : undefined,
+          customLessonIds: "customLessonIds" in preset ? preset.customLessonIds : undefined,
+          count: preset.questionCount,
+          timerSeconds: preset.timerSeconds,
+          difficulty: preset.difficulty,
+          questionTypes: preset.questionTypes || [],
+          autoAdvance: preset.autoAdvance,
+          allowHints: preset.allowHints,
+        });
+      } else {
+        setWizardStep(2);
+      }
+    },
+    [startQuiz]
+  );
+
+  const handleSaveCurrentPreset = useCallback(() => {
+    const trimmed = presetNameInput.trim();
+    if (!trimmed) return;
+    const newPreset: SavedQuizPreset = {
+      id: `upreset-${Date.now()}`,
+      name: trimmed.slice(0, 36),
+      scope,
+      sprintTopicSource: scope === "timed-blitz" ? sprintTopicSource : undefined,
+      selectedModuleId,
+      selectedLessonId,
+      customLessonIds,
+      questionCount,
+      timerSeconds,
+      difficulty: difficultyPref,
+      questionTypes,
+      autoAdvance,
+      allowHints,
+    };
+    setSavedPresets(saveCustomQuizPreset(newPreset));
+    setPresetNameInput("");
+    setShowSavePresetForm(false);
+    setPresetFeedbackNote(`Saved preset "${newPreset.name}"`);
+  }, [
+    presetNameInput,
+    scope,
+    sprintTopicSource,
+    selectedModuleId,
+    selectedLessonId,
+    customLessonIds,
+    questionCount,
+    timerSeconds,
+    difficultyPref,
+    questionTypes,
+    autoAdvance,
+    allowHints,
+  ]);
+
+  const handleDeleteSavedPreset = useCallback((id: string) => {
+    setSavedPresets(deleteCustomQuizPreset(id));
+  }, []);
+
+  const toggleQuestionTypeFilter = useCallback((type: QuizQuestionTypeFilter) => {
+    setQuestionTypes((prev) =>
+      prev.includes(type) ? prev.filter((t) => t !== type) : [...prev, type]
+    );
+  }, []);
 
   const filteredCustomModules = useMemo(() => {
     const q = customTopicSearch.trim().toLowerCase();
@@ -1051,10 +1419,11 @@ export const QuizView: React.FC<QuizViewProps> = ({
     [allLessons, masteryMap, progress.completedLessonIds]
   );
 
-  const difficultyLabelMap: Record<typeof difficultyPref, string> = {
+  const difficultyLabelMap: Record<QuizDifficultyPref, string> = {
     adaptive: "Auto",
     beginner: "Easy",
     intermediate: "Medium",
+    advanced: "Hard",
     mixed: "Mixed",
   };
 
@@ -1136,10 +1505,108 @@ export const QuizView: React.FC<QuizViewProps> = ({
         {activeTab === "quiz" && (
           <>
             {/* ============================================================
-                STAGE 1: STEP-BY-STEP QUIZ SETUP WIZARD
+                STAGE 1: PRESETS BAR + STEP-BY-STEP QUIZ SETUP WIZARD
                ============================================================ */}
             {stage === "setup" && (
               <div className="space-y-5">
+                {/* Quick & Saved Presets Strip */}
+                <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#15171E] p-4 sm:p-5 space-y-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                        <Zap className="w-4 h-4 text-amber-500 dark:text-[#F2BC72] shrink-0" />
+                        <span>Quick Presets</span>
+                      </h2>
+                      <p className="text-xs text-slate-500 dark:text-[#BFC4CE]">
+                        Tap any preset to customize it, or press play to start right away.
+                      </p>
+                    </div>
+                    {presetFeedbackNote && (
+                      <span className="text-xs font-medium text-emerald-600 dark:text-[#65D9D0]">
+                        {presetFeedbackNote}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                    {BUILT_IN_PRESETS.map((preset) => (
+                      <div
+                        key={preset.id}
+                        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#08090D]/50 p-2.5 flex items-center justify-between gap-2"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => applyPreset(preset, false)}
+                          className="min-w-0 flex-1 text-left cursor-pointer px-1 py-0.5"
+                        >
+                          <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                            {preset.name}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-[#BFC4CE] truncate tabular-nums">
+                            {preset.subtitle}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyPreset(preset, true)}
+                          aria-label={`Start ${preset.name}`}
+                          className="min-w-[40px] min-h-[40px] rounded-lg bg-blue-600 hover:bg-blue-700 dark:bg-[#8BBEFF] dark:hover:bg-[#73aef8] text-white dark:text-[#08090D] flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                        >
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+
+                  {savedPresets.length > 0 && (
+                    <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                      <div className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                        Your Saved Presets ({savedPresets.length})
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                        {savedPresets.map((up) => (
+                          <div
+                            key={up.id}
+                            className="rounded-xl border border-blue-200/80 dark:border-[#8BBEFF]/25 bg-blue-50/40 dark:bg-[#8BBEFF]/5 p-2.5 flex items-center justify-between gap-2"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => applyPreset(up, false)}
+                              className="min-w-0 flex-1 text-left cursor-pointer px-1 py-0.5"
+                            >
+                              <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                {up.name}
+                              </div>
+                              <div className="text-[11px] text-slate-500 dark:text-[#BFC4CE] truncate tabular-nums">
+                                {up.questionCount} Qs · {formatTimerShort(up.timerSeconds)} ·{" "}
+                                {difficultyLabelMap[up.difficulty]}
+                              </div>
+                            </button>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => applyPreset(up, true)}
+                                aria-label={`Start ${up.name}`}
+                                className="min-w-[38px] min-h-[38px] rounded-lg bg-blue-600 hover:bg-blue-700 dark:bg-[#8BBEFF] dark:hover:bg-[#73aef8] text-white dark:text-[#08090D] flex items-center justify-center cursor-pointer transition-colors"
+                              >
+                                <Play className="w-3.5 h-3.5 fill-current" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteSavedPreset(up.id)}
+                                aria-label={`Delete ${up.name}`}
+                                className="min-w-[38px] min-h-[38px] rounded-lg border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 flex items-center justify-center cursor-pointer transition-colors"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </section>
+
                 {/* Wizard Card */}
                 <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#15171E] overflow-hidden">
                   {/* Interactive 3-Step Wizard Progress Stepper */}
@@ -1201,7 +1668,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
                             Step 1 of 3: Choose how you want to practice
                           </h2>
                           <p className="text-xs sm:text-sm text-slate-600 dark:text-[#BFC4CE] mt-0.5">
-                            Pick a quiz style below, then set your topic and length next.
+                            Pick a quiz style below, then customize timer, length, and topics next.
                           </p>
                         </div>
                       </div>
@@ -1214,7 +1681,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
                             <button
                               key={item.id}
                               type="button"
-                              onClick={() => setScope(item.id)}
+                              onClick={() => handleSelectModeScope(item.id)}
                               className={`min-h-[96px] text-left p-4 rounded-xl border transition-all cursor-pointer flex flex-col justify-between gap-3 ${
                                 isActive
                                   ? "border-blue-500 bg-blue-50/80 dark:bg-[#8BBEFF]/12 dark:border-[#8BBEFF]"
@@ -1392,7 +1859,43 @@ export const QuizView: React.FC<QuizViewProps> = ({
                         </div>
                       )}
 
-                      {scope === "module" && (
+                      {scope === "timed-blitz" && (
+                        <div className="space-y-3">
+                          <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-white block">
+                            Sprint Topic Source
+                          </span>
+                          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                            {(
+                              [
+                                { id: "unlocked", label: "Unlocked" },
+                                { id: "all", label: "All 24 Topics" },
+                                { id: "weak-spots", label: "Weak Spots" },
+                                { id: "module", label: "One Module" },
+                                { id: "custom-topics", label: "Custom Topics" },
+                              ] as const
+                            ).map((src) => {
+                              const active = sprintTopicSource === src.id;
+                              return (
+                                <button
+                                  key={src.id}
+                                  type="button"
+                                  onClick={() => setSprintTopicSource(src.id)}
+                                  className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                                    active
+                                      ? "border-blue-500 bg-blue-50/80 dark:bg-[#8BBEFF]/12 dark:border-[#8BBEFF] text-slate-900 dark:text-white"
+                                      : "border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#08090D]/50 text-slate-600 dark:text-[#BFC4CE] hover:border-slate-300 dark:hover:border-slate-700"
+                                  }`}
+                                >
+                                  {src.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {(scope === "module" ||
+                        (scope === "timed-blitz" && sprintTopicSource === "module")) && (
                         <div className="space-y-3">
                           <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-white block">
                             Choose Module
@@ -1444,7 +1947,9 @@ export const QuizView: React.FC<QuizViewProps> = ({
                         </div>
                       )}
 
-                      {scope === "custom-topics" && (
+                      {(scope === "custom-topics" ||
+                        (scope === "timed-blitz" &&
+                          sprintTopicSource === "custom-topics")) && (
                         <div className="space-y-3.5">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div>
@@ -1510,7 +2015,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
 
                           {customLessonIds.length === 0 && (
                             <div className="p-3.5 rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/20 text-xs font-medium text-amber-900 dark:text-[#F2BC72]">
-                              Select at least 1 topic below to build your custom quiz.
+                              Select at least 1 topic below to build your quiz.
                             </div>
                           )}
 
@@ -1603,7 +2108,9 @@ export const QuizView: React.FC<QuizViewProps> = ({
 
                       {(scope === "adaptive" ||
                         scope === "weak-spots" ||
-                        scope === "timed-blitz") && (
+                        (scope === "timed-blitz" &&
+                          sprintTopicSource !== "module" &&
+                          sprintTopicSource !== "custom-topics")) && (
                         <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#08090D]/60 space-y-1">
                           <div className="text-xs font-bold text-slate-900 dark:text-white">
                             Topic Selection: {previewPlan.scopeLabel}
@@ -1614,58 +2121,63 @@ export const QuizView: React.FC<QuizViewProps> = ({
                         </div>
                       )}
 
-                      {/* Length & Difficulty Responsive Card Grids */}
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-5 pt-2 border-t border-slate-200 dark:border-slate-800">
+                      {/* Length & Difficulty Responsive Grids */}
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-5 pt-4 border-t border-slate-200 dark:border-slate-800">
                         <div className="space-y-2.5">
-                          <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-white block">
-                            Session Length
-                          </span>
-                          {scope === "timed-blitz" ? (
-                            <div className="min-h-[48px] px-4 py-3 rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/20 text-xs font-semibold text-amber-800 dark:text-[#F2BC72] flex items-center justify-between">
-                              <span>Fixed Sprint Round</span>
-                              <span className="font-mono tabular-nums">12 Qs · 90s</span>
-                            </div>
-                          ) : (
-                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                              {[
-                                { cnt: 5, tag: "Quick" },
-                                { cnt: 8, tag: "Standard" },
-                                { cnt: 12, tag: "Deep" },
-                                { cnt: 20, tag: "Marathon" },
-                              ].map((opt) => {
-                                const active = questionCount === opt.cnt;
-                                return (
-                                  <button
-                                    key={opt.cnt}
-                                    type="button"
-                                    onClick={() => setQuestionCount(opt.cnt)}
-                                    className={`min-h-[52px] py-2 px-2.5 rounded-xl border text-center transition-colors cursor-pointer ${
-                                      active
-                                        ? "border-blue-500 bg-blue-50/80 dark:bg-[#8BBEFF]/12 dark:border-[#8BBEFF] text-slate-900 dark:text-white"
-                                        : "border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#08090D]/50 text-slate-600 dark:text-[#BFC4CE] hover:border-slate-300 dark:hover:border-slate-700"
-                                    }`}
-                                  >
-                                    <div className="text-sm font-bold tabular-nums">
-                                      {opt.cnt} Qs
-                                    </div>
-                                    <div className="text-[11px] opacity-80">{opt.tag}</div>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          )}
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-white">
+                              Session Length
+                            </span>
+                            <label className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-[#BFC4CE]">
+                              <span>Custom:</span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={50}
+                                value={questionCount}
+                                onChange={(e) => {
+                                  const v = Math.max(1, Math.min(50, Number(e.target.value) || 1));
+                                  setQuestionCount(v);
+                                }}
+                                aria-label="Custom question count"
+                                className="w-16 min-h-[34px] px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#08090D] text-xs font-mono font-bold text-slate-900 dark:text-white text-center tabular-nums"
+                              />
+                            </label>
+                          </div>
+                          <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                            {[5, 8, 12, 15, 20, 30].map((cnt) => {
+                              const active = questionCount === cnt;
+                              return (
+                                <button
+                                  key={cnt}
+                                  type="button"
+                                  onClick={() => setQuestionCount(cnt)}
+                                  className={`min-h-[48px] py-2 px-2 rounded-xl border text-center transition-colors cursor-pointer ${
+                                    active
+                                      ? "border-blue-500 bg-blue-50/80 dark:bg-[#8BBEFF]/12 dark:border-[#8BBEFF] text-slate-900 dark:text-white"
+                                      : "border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#08090D]/50 text-slate-600 dark:text-[#BFC4CE] hover:border-slate-300 dark:hover:border-slate-700"
+                                  }`}
+                                >
+                                  <div className="text-xs sm:text-sm font-bold tabular-nums">
+                                    {cnt} Qs
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
                         </div>
 
                         <div className="space-y-2.5">
                           <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-white block">
                             Difficulty Level
                           </span>
-                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
                             {(
                               [
                                 { id: "adaptive", label: "Auto" },
                                 { id: "beginner", label: "Easy" },
                                 { id: "intermediate", label: "Medium" },
+                                { id: "advanced", label: "Hard" },
                                 { id: "mixed", label: "Mixed" },
                               ] as const
                             ).map((d) => {
@@ -1675,7 +2187,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
                                   key={d.id}
                                   type="button"
                                   onClick={() => setDifficultyPref(d.id)}
-                                  className={`min-h-[52px] py-2 px-3 rounded-xl border text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                                  className={`min-h-[48px] py-2 px-2.5 rounded-xl border text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                                     active
                                       ? "border-blue-500 bg-blue-50/80 dark:bg-[#8BBEFF]/12 dark:border-[#8BBEFF] text-slate-900 dark:text-white"
                                       : "border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#08090D]/50 text-slate-600 dark:text-[#BFC4CE] hover:border-slate-300 dark:hover:border-slate-700"
@@ -1687,6 +2199,184 @@ export const QuizView: React.FC<QuizViewProps> = ({
                             })}
                           </div>
                         </div>
+                      </div>
+
+                      {/* Timer Customization + Question Format Filter */}
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-5 pt-4 border-t border-slate-200 dark:border-slate-800">
+                        <div className="space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-white">
+                              Countdown Timer
+                            </span>
+                            <label className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-[#BFC4CE]">
+                              <span>Custom (sec):</span>
+                              <input
+                                type="number"
+                                min={10}
+                                max={1800}
+                                step={15}
+                                value={timerSeconds ?? ""}
+                                placeholder="Off"
+                                onChange={(e) => {
+                                  const raw = e.target.value.trim();
+                                  if (!raw) {
+                                    setTimerSeconds(null);
+                                    return;
+                                  }
+                                  const parsed = Math.max(10, Math.min(1800, Number(raw) || 60));
+                                  setTimerSeconds(parsed);
+                                }}
+                                aria-label="Custom timer duration in seconds"
+                                className="w-20 min-h-[34px] px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#08090D] text-xs font-mono font-bold text-slate-900 dark:text-white text-center tabular-nums"
+                              />
+                            </label>
+                          </div>
+                          <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5">
+                            {(
+                              [
+                                { val: null, label: "No Timer" },
+                                { val: 30, label: "30s" },
+                                { val: 60, label: "60s" },
+                                { val: 90, label: "90s" },
+                                { val: 120, label: "2m" },
+                                { val: 180, label: "3m" },
+                                { val: 300, label: "5m" },
+                              ] as const
+                            ).map((t) => {
+                              const active = timerSeconds === t.val;
+                              return (
+                                <button
+                                  key={t.label}
+                                  type="button"
+                                  onClick={() => setTimerSeconds(t.val)}
+                                  className={`min-h-[44px] px-2 py-2 rounded-xl border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                                    active
+                                      ? "border-amber-500 bg-amber-50/80 dark:bg-[#F2BC72]/15 dark:border-[#F2BC72] text-amber-900 dark:text-[#F2BC72]"
+                                      : "border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#08090D]/50 text-slate-600 dark:text-[#BFC4CE] hover:border-slate-300 dark:hover:border-slate-700"
+                                  }`}
+                                >
+                                  {t.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="space-y-2.5">
+                          <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-white block">
+                            Question Formats
+                          </span>
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setQuestionTypes([])}
+                              className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                                questionTypes.length === 0
+                                  ? "border-blue-500 bg-blue-50/80 dark:bg-[#8BBEFF]/12 dark:border-[#8BBEFF] text-slate-900 dark:text-white"
+                                  : "border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#08090D]/50 text-slate-600 dark:text-[#BFC4CE]"
+                              }`}
+                            >
+                              All Formats
+                            </button>
+                            {(
+                              [
+                                { id: "predict-output", label: "Predict Output" },
+                                { id: "find-bug", label: "Find Bug" },
+                                { id: "code-fill", label: "Fill Code" },
+                                { id: "multiple-choice", label: "Concept MCQ" },
+                              ] as const
+                            ).map((qt) => {
+                              const active = questionTypes.includes(qt.id);
+                              return (
+                                <button
+                                  key={qt.id}
+                                  type="button"
+                                  onClick={() => toggleQuestionTypeFilter(qt.id)}
+                                  className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                                    active
+                                      ? "border-blue-500 bg-blue-50/80 dark:bg-[#8BBEFF]/12 dark:border-[#8BBEFF] text-slate-900 dark:text-white"
+                                      : "border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#08090D]/50 text-slate-600 dark:text-[#BFC4CE]"
+                                  }`}
+                                >
+                                  {qt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Pacing Toggles + Save Custom Preset */}
+                      <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setAutoAdvance((v) => !v)}
+                            aria-pressed={autoAdvance}
+                            className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-xs font-semibold transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap ${
+                              autoAdvance
+                                ? "border-blue-500 bg-blue-50/80 dark:bg-[#8BBEFF]/12 dark:border-[#8BBEFF] text-slate-900 dark:text-white"
+                                : "border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#08090D]/50 text-slate-600 dark:text-[#BFC4CE]"
+                            }`}
+                          >
+                            <span>Auto-Advance: {autoAdvance ? "On (0.9s)" : "Off"}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setAllowHints((v) => !v)}
+                            aria-pressed={allowHints}
+                            className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-xs font-semibold transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap ${
+                              allowHints
+                                ? "border-emerald-500/70 bg-emerald-50/60 dark:bg-emerald-950/20 text-emerald-800 dark:text-[#65D9D0]"
+                                : "border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#08090D]/50 text-slate-600 dark:text-[#BFC4CE]"
+                            }`}
+                          >
+                            <span>Hints: {allowHints ? "Enabled" : "Hidden"}</span>
+                          </button>
+                        </div>
+
+                        {showSavePresetForm ? (
+                          <div className="flex items-center gap-2 w-full sm:w-auto">
+                            <input
+                              type="text"
+                              value={presetNameInput}
+                              onChange={(e) => setPresetNameInput(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  handleSaveCurrentPreset();
+                                }
+                              }}
+                              placeholder="Preset name..."
+                              className="flex-1 sm:w-44 min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#08090D] text-xs text-slate-900 dark:text-white focus:outline-hidden focus:border-blue-500"
+                            />
+                            <button
+                              type="button"
+                              onClick={handleSaveCurrentPreset}
+                              disabled={!presetNameInput.trim()}
+                              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 dark:bg-[#8BBEFF] dark:hover:bg-[#73aef8] text-white dark:text-[#08090D] text-xs font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setShowSavePresetForm(false)}
+                              className="min-h-[44px] px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-white cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setShowSavePresetForm(true)}
+                            className="min-h-[44px] flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-[#252933] text-xs font-semibold text-blue-600 dark:text-[#8BBEFF] transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            <BookmarkPlus className="w-4 h-4" />
+                            <span>Save as Preset</span>
+                          </button>
+                        )}
                       </div>
 
                       {/* Wizard Step 2 Footer */}
@@ -1702,7 +2392,12 @@ export const QuizView: React.FC<QuizViewProps> = ({
                         <button
                           type="button"
                           onClick={() => setWizardStep(3)}
-                          disabled={scope === "custom-topics" && customLessonIds.length === 0}
+                          disabled={
+                            (scope === "custom-topics" ||
+                              (scope === "timed-blitz" &&
+                                sprintTopicSource === "custom-topics")) &&
+                            customLessonIds.length === 0
+                          }
                           className="w-full sm:w-auto min-h-[48px] flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 dark:bg-[#8BBEFF] dark:hover:bg-[#73aef8] text-white dark:text-[#08090D] font-bold text-sm shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
                         >
                           <span>Next: Review Plan</span>
@@ -1736,19 +2431,21 @@ export const QuizView: React.FC<QuizViewProps> = ({
                         </div>
                         <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#08090D]/60">
                           <div className="text-xs text-slate-500 dark:text-[#BFC4CE]">
-                            Format
+                            Format & Timer
                           </div>
                           <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5 tabular-nums">
-                            {previewPlan.questions.length} Qs · {difficultyLabelMap[difficultyPref]}
+                            {previewPlan.questions.length} Qs · {formatTimerShort(timerSeconds)} ·{" "}
+                            {difficultyLabelMap[difficultyPref]}
                           </div>
                         </div>
                         <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#08090D]/60">
                           <div className="text-xs text-slate-500 dark:text-[#BFC4CE]">
-                            Topics Covered
+                            Topics & Pacing
                           </div>
                           <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5 tabular-nums">
                             {previewPlan.targetLessonIds.length} lesson
-                            {previewPlan.targetLessonIds.length === 1 ? "" : "s"}
+                            {previewPlan.targetLessonIds.length === 1 ? "" : "s"} ·{" "}
+                            {autoAdvance ? "Auto-next" : "Manual"}
                           </div>
                         </div>
                       </div>
@@ -1878,32 +2575,87 @@ export const QuizView: React.FC<QuizViewProps> = ({
                       <span className="font-bold text-slate-900 dark:text-white truncate">
                         {scopeLabel}
                       </span>
-                      <span className="text-slate-400" aria-hidden="true">·</span>
-                      {scope === "timed-blitz" ? (
-                        <span
-                          className={`font-mono font-bold tabular-nums shrink-0 ${
-                            blitzRemaining <= 15
-                              ? "text-rose-600 dark:text-rose-400"
-                              : "text-amber-600 dark:text-[#F2BC72]"
-                          }`}
-                        >
-                          {blitzRemaining}s left
-                        </span>
-                      ) : (
-                        <span className="font-mono text-slate-500 dark:text-[#BFC4CE] tabular-nums shrink-0">
-                          {formatDuration(elapsedSeconds)}
-                        </span>
-                      )}
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={openSetupWizard}
-                      className="min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-[#BFC4CE] hover:text-slate-900 dark:hover:text-white bg-slate-50 dark:bg-[#08090D] cursor-pointer shrink-0 whitespace-nowrap"
-                    >
-                      Setup
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setIsTimerPaused((p) => !p)}
+                        className="min-h-[40px] px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-[#BFC4CE] bg-slate-50 dark:bg-[#08090D] flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                      >
+                        {isTimerPaused ? (
+                          <>
+                            <Play className="w-3.5 h-3.5" />
+                            <span>Resume</span>
+                          </>
+                        ) : (
+                          <>
+                            <Pause className="w-3.5 h-3.5" />
+                            <span>Pause</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={openSetupWizard}
+                        className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-[#BFC4CE] hover:text-slate-900 dark:hover:text-white bg-slate-50 dark:bg-[#08090D] cursor-pointer whitespace-nowrap"
+                      >
+                        Setup
+                      </button>
+                    </div>
                   </div>
+
+                  {/* Mobile Live Timer Banner */}
+                  {activeTimerLimitSec !== null && activeTimerLimitSec > 0 ? (
+                    <div
+                      className={`p-2.5 rounded-xl border space-y-1.5 ${
+                        blitzRemaining <= 15
+                          ? "border-rose-300 dark:border-rose-800 bg-rose-50/70 dark:bg-rose-950/25"
+                          : "border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/20"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                          <Clock className="w-3.5 h-3.5" />
+                          <span>{isTimerPaused ? "Timer Paused" : "Time Remaining"}</span>
+                        </span>
+                        <span
+                          className={`font-mono text-base font-bold tabular-nums ${
+                            blitzRemaining <= 15
+                              ? "text-rose-600 dark:text-rose-400"
+                              : "text-amber-700 dark:text-[#F2BC72]"
+                          }`}
+                        >
+                          {formatCountdown(blitzRemaining)}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-slate-200/70 dark:bg-[#08090D] overflow-hidden">
+                        <div
+                          className={`h-full transition-all duration-300 ${
+                            blitzRemaining <= 15
+                              ? "bg-rose-500"
+                              : "bg-amber-500 dark:bg-[#F2BC72]"
+                          }`}
+                          style={{
+                            width: `${Math.max(
+                              0,
+                              Math.min(100, (blitzRemaining / activeTimerLimitSec) * 100)
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#08090D]/60 text-xs">
+                      <span className="text-slate-600 dark:text-[#BFC4CE] flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5" />
+                        <span>{isTimerPaused ? "Stopwatch Paused" : "Elapsed Time"}</span>
+                      </span>
+                      <span className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                        {formatCountdown(elapsedSeconds)}
+                      </span>
+                    </div>
+                  )}
 
                   {/* Mobile Live Metrics Row */}
                   <div className="flex items-center justify-between gap-3 text-xs tabular-nums">
@@ -2106,7 +2858,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
                             <span className="capitalize">{currentQuestion.difficulty}</span>
                           </div>
 
-                          {scope === "timed-blitz" ? (
+                          {activeTimerLimitSec !== null && activeTimerLimitSec > 0 ? (
                             <div
                               className={`hidden lg:flex items-center gap-1.5 font-mono font-bold tabular-nums ${
                                 blitzRemaining <= 15
@@ -2115,12 +2867,18 @@ export const QuizView: React.FC<QuizViewProps> = ({
                               }`}
                             >
                               <Clock className="w-3.5 h-3.5" />
-                              <span>{blitzRemaining}s left</span>
+                              <span>
+                                {formatCountdown(blitzRemaining)}
+                                {isTimerPaused ? " (Paused)" : " left"}
+                              </span>
                             </div>
                           ) : (
                             <div className="hidden lg:flex items-center gap-1.5 font-mono tabular-nums">
                               <Clock className="w-3.5 h-3.5" />
-                              <span>{formatDuration(elapsedSeconds)}</span>
+                              <span>
+                                {formatCountdown(elapsedSeconds)}
+                                {isTimerPaused ? " (Paused)" : ""}
+                              </span>
                             </div>
                           )}
                         </div>
@@ -2150,7 +2908,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
                         renderCodeBlock(currentQuestion.codeSnippet)}
 
                       {/* Hint Control & Drawer (44px+ hit area) */}
-                      {selectedOption === null && currentQuestion.hint && (
+                      {activeAllowHints && selectedOption === null && currentQuestion.hint && (
                         <div>
                           <button
                             type="button"
@@ -2354,6 +3112,93 @@ export const QuizView: React.FC<QuizViewProps> = ({
                         Setup
                       </button>
                     </div>
+
+                    {/* Dedicated Desktop Timer / Countdown Card */}
+                    {activeTimerLimitSec !== null && activeTimerLimitSec > 0 ? (
+                      <div
+                        className={`p-3.5 rounded-xl border space-y-2 ${
+                          blitzRemaining <= 15
+                            ? "border-rose-300 dark:border-rose-800 bg-rose-50/70 dark:bg-rose-950/25"
+                            : "border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/20"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                            <Clock className="w-3.5 h-3.5" />
+                            <span>{isTimerPaused ? "Paused" : "Sprint Timer"}</span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setIsTimerPaused((p) => !p)}
+                            className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#15171E] text-[11px] font-semibold text-slate-700 dark:text-[#BFC4CE] hover:text-slate-900 dark:hover:text-white flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                          >
+                            {isTimerPaused ? (
+                              <>
+                                <Play className="w-3 h-3" />
+                                <span>Resume</span>
+                              </>
+                            ) : (
+                              <>
+                                <Pause className="w-3 h-3" />
+                                <span>Pause</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <div
+                          className={`font-mono text-2xl font-bold tabular-nums ${
+                            blitzRemaining <= 15
+                              ? "text-rose-600 dark:text-rose-400"
+                              : "text-amber-700 dark:text-[#F2BC72]"
+                          }`}
+                        >
+                          {formatCountdown(blitzRemaining)}
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-slate-200/80 dark:bg-[#08090D] overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-300 ${
+                              blitzRemaining <= 15
+                                ? "bg-rose-500"
+                                : "bg-amber-500 dark:bg-[#F2BC72]"
+                            }`}
+                            style={{
+                              width: `${Math.max(
+                                0,
+                                Math.min(100, (blitzRemaining / activeTimerLimitSec) * 100)
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#08090D]/60 flex items-center justify-between gap-2">
+                        <div>
+                          <div className="text-xs text-slate-500 dark:text-[#BFC4CE]">
+                            {isTimerPaused ? "Paused" : "Stopwatch"}
+                          </div>
+                          <div className="font-mono text-xl font-bold tabular-nums text-slate-900 dark:text-white mt-0.5">
+                            {formatCountdown(elapsedSeconds)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setIsTimerPaused((p) => !p)}
+                          className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#15171E] text-xs font-semibold text-slate-700 dark:text-[#BFC4CE] hover:text-slate-900 dark:hover:text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                        >
+                          {isTimerPaused ? (
+                            <>
+                              <Play className="w-3.5 h-3.5" />
+                              <span>Resume</span>
+                            </>
+                          ) : (
+                            <>
+                              <Pause className="w-3.5 h-3.5" />
+                              <span>Pause</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    )}
 
                     <div className="grid grid-cols-3 gap-2.5">
                       <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#08090D]/60">

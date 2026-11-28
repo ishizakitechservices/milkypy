@@ -12,6 +12,42 @@ export type QuizScope =
   | "weak-spots"
   | "timed-blitz";
 
+export type SprintTopicSource =
+  | "unlocked"
+  | "all"
+  | "weak-spots"
+  | "module"
+  | "custom-topics";
+
+export type QuizQuestionTypeFilter =
+  | "predict-output"
+  | "multiple-choice"
+  | "find-bug"
+  | "code-fill";
+
+export type QuizDifficultyPref =
+  | "adaptive"
+  | "beginner"
+  | "intermediate"
+  | "advanced"
+  | "mixed";
+
+export interface SavedQuizPreset {
+  id: string;
+  name: string;
+  scope: QuizScope;
+  sprintTopicSource?: SprintTopicSource;
+  selectedModuleId?: string;
+  selectedLessonId?: string;
+  customLessonIds?: string[];
+  questionCount: number;
+  timerSeconds: number | null;
+  difficulty: QuizDifficultyPref;
+  questionTypes: QuizQuestionTypeFilter[];
+  autoAdvance: boolean;
+  allowHints: boolean;
+}
+
 export interface LessonMasteryRecord {
   lessonId: string;
   lessonTitle: string;
@@ -55,7 +91,52 @@ export interface QuizSessionRecord {
 const KEY_MASTERY = "milkypy_quiz_mastery_v1";
 const KEY_HISTORY = "milkypy_quiz_history_v1";
 const KEY_RECENT_QUESTIONS = "milkypy_seen_quiz_sigs_v1";
+const KEY_CUSTOM_PRESETS = "milkypy_quiz_presets_v1";
 export const MAX_RECENT_QUESTIONS = 150;
+
+export function loadSavedQuizPresets(): SavedQuizPreset[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(KEY_CUSTOM_PRESETS);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (item): item is SavedQuizPreset =>
+            Boolean(item && typeof item.id === "string" && typeof item.name === "string")
+        );
+      }
+    }
+  } catch {
+    // ignore storage read errors
+  }
+  return [];
+}
+
+export function saveCustomQuizPreset(preset: SavedQuizPreset): SavedQuizPreset[] {
+  const existing = loadSavedQuizPresets();
+  const next = [preset, ...existing.filter((p) => p.id !== preset.id)].slice(0, 24);
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(KEY_CUSTOM_PRESETS, JSON.stringify(next));
+    } catch {
+      // ignore quota errors
+    }
+  }
+  return next;
+}
+
+export function deleteCustomQuizPreset(presetId: string): SavedQuizPreset[] {
+  const next = loadSavedQuizPresets().filter((p) => p.id !== presetId);
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(KEY_CUSTOM_PRESETS, JSON.stringify(next));
+    } catch {
+      // ignore quota errors
+    }
+  }
+  return next;
+}
 
 export function loadRecentQuizQuestions(): string[] {
   if (typeof window === "undefined") return [];
